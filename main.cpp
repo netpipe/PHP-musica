@@ -1,971 +1,889 @@
 /*
-    MidiRelayClient.cpp
+    PHP-musica client (Qt 5.12+) - play MIDI together through the PHP relay (index.php).
 
-    Single-file Qt 5.12 C++ client for midi_relay.php.
+    - Log in, create or join a room with its code, pick a device name and instrument.
+    - MIDI keyboard in / MIDI out on Windows (WinMM), macOS (CoreMIDI) and Linux (ALSA): see midiio.h.
+    - Every note is sent with the time it was played (clock synced with the server). Incoming notes are played
+      at that time + your buffer by a timing thread, so the rhythm survives network jitter.
+    - Each other player gets their own MIDI channel + instrument on your output (drums stay on channel 10).
+    - Players table: measured delay from each player to you, and how many notes arrived too late for the buffer.
+    - WAV sharing within the room.
 
-    Features:
-        - Login/register against PHP relay.
-        - Create/connect a relay device.
-        - Send MIDI events.
-        - Long-poll incoming MIDI/WAV events.
-        - Upload WAV files.
-        - Play received WAV files.
-        - Windows-only local MIDI input/output using WinMM.
-
-    Example compile on Linux:
-        g++ -std=c++11 -fPIC MidiRelayClient.cpp \
-            $(pkg-config --cflags --libs Qt5Widgets Qt5Network Qt5Multimedia) \
-            -o MidiRelayClient
-
-    Example compile on Windows MinGW:
-        g++ -std=c++11 -fPIC MidiRelayClient.cpp \
-            $(pkg-config --cflags --libs Qt5Widgets Qt5Network Qt5Multimedia) \
-            -lwinmm -o MidiRelayClient.exe
+    Build:  qmake && make        (see musica.pro)
+    Test/automation mode (no window needed, e.g. QT_QPA_PLATFORM=offscreen):
+      ./musica --server URL --user NAME --password PW (--join CODE | --create NAME) --device NAME
+               [--program N] [--buffer MS] [--play N] [--seconds S] [--report FILE]
 */
 
 #include <QApplication>
-#include <QWidget>
-#include <QVBoxLayout>
-#include <QHBoxLayout>
-#include <QFormLayout>
-#include <QLabel>
-#include <QLineEdit>
-#include <QPushButton>
+#include <QCheckBox>
+#include <QClipboard>
 #include <QComboBox>
-#include <QSpinBox>
-#include <QListWidget>
-#include <QPlainTextEdit>
+#include <QCommandLineParser>
+#include <QDateTime>
+#include <QFile>
 #include <QFileDialog>
-#include <QNetworkAccessManager>
-#include <QNetworkRequest>
-#include <QNetworkReply>
+#include <QFileInfo>
+#include <QFormLayout>
+#include <QHBoxLayout>
+#include <QHeaderView>
 #include <QHttpMultiPart>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
-#include <QJsonArray>
-#include <QTimer>
-#include <QDateTime>
-#include <QUrl>
-#include <QUrlQuery>
+#include <QLabel>
+#include <QLineEdit>
+#include <QListWidget>
 #include <QMediaPlayer>
-#include <QMediaContent>
-#include <QFile>
-#include <QFileInfo>
-#include <QDir>
+#include <QNetworkAccessManager>
+#include <QNetworkReply>
+#include <QNetworkRequest>
+#include <QPlainTextEdit>
+#include <QPointer>
+#include <QPushButton>
 #include <QRandomGenerator>
-#include <QEvent>
-#include <QCoreApplication>
-#include <QPair>
-#include <QVector>
-#include <QString>
-#include <QByteArray>
+#include <QSettings>
+#include <QSpinBox>
+#include <QTableWidget>
+#include <QTimer>
+#include <QUrlQuery>
+#include <QVBoxLayout>
 
-#ifdef Q_OS_WIN
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-#include <mmsystem.h>
-#ifdef _MSC_VER
-#pragma comment(lib, "winmm.lib")
-#endif
-#endif
+#include <algorithm>
+#include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <map>
+#include <mutex>
+#include <queue>
+#include <thread>
 
-static const QEvent::Type MidiInputEventType = static_cast<QEvent::Type>(QEvent::User + 1);
+#include "midiio.h"
 
-class MidiInputEvent : public QEvent
+// ------------------------------------------------------------------------------------------- clock
+// one monotonic clock for everything; server time = steadyMs() + offset
+static double steadyMs()
 {
-public:
-    int status;
-    int data1;
-    int data2;
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 
-    MidiInputEvent(int s, int d1, int d2)
-        : QEvent(MidiInputEventType),
-          status(s),
-          data1(d1),
-          data2(d2)
-    {
-    }
+// ------------------------------------------------------------------------------------------- timing thread
+// plays MIDI messages at an exact moment (steadyMs clock); the sink runs on this thread
+struct TimedMsg {
+    double due;
+    unsigned char b[3];
+    int len;
+    qint64 seq;
+    bool operator>(const TimedMsg &o) const { return due != o.due ? due > o.due : seq > o.seq; }
 };
 
-class MainWindow : public QWidget
-{
+class Scheduler {
 public:
-    explicit MainWindow(QWidget *parent = nullptr);
-    ~MainWindow();
+    using Sink = std::function<void(const TimedMsg &, double lateMs)>;
+    ~Scheduler() { stop(); }
+    void start(Sink sink)
+    {
+        stop();
+        m_sink = std::move(sink);
+        m_run = true;
+        m_thread = std::thread([this] { loop(); });
+    }
+    void stop()
+    {
+        { std::lock_guard<std::mutex> l(m_mu); m_run = false; }
+        m_cv.notify_all();
+        if (m_thread.joinable()) m_thread.join();
+    }
+    void at(double due, const unsigned char *b, int len)
+    {
+        TimedMsg m; m.due = due; m.len = len; m.b[0] = b[0]; m.b[1] = len > 1 ? b[1] : 0; m.b[2] = len > 2 ? b[2] : 0;
+        { std::lock_guard<std::mutex> l(m_mu); m.seq = m_seq++; m_q.push(m); }
+        m_cv.notify_all();
+    }
+    void clear() { std::lock_guard<std::mutex> l(m_mu); m_q = decltype(m_q)(); }
+private:
+    void loop()
+    {
+        std::unique_lock<std::mutex> l(m_mu);
+        while (m_run) {
+            if (m_q.empty()) { m_cv.wait(l); continue; }
+            double due = m_q.top().due, now = steadyMs();
+            if (due > now + 0.2) {
+                auto tp = std::chrono::steady_clock::time_point(std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                              std::chrono::duration<double, std::milli>(due)));
+                m_cv.wait_until(l, tp);
+                continue;
+            }
+            TimedMsg m = m_q.top(); m_q.pop();
+            l.unlock();
+            if (m_sink) m_sink(m, steadyMs() - m.due);
+            l.lock();
+        }
+    }
+    std::priority_queue<TimedMsg, std::vector<TimedMsg>, std::greater<TimedMsg>> m_q;
+    std::mutex m_mu;
+    std::condition_variable m_cv;
+    std::thread m_thread;
+    bool m_run = false;
+    qint64 m_seq = 0;
+    Sink m_sink;
+};
+
+// ------------------------------------------------------------------------------------------- events
+static const QEvent::Type MidiInputEventType = static_cast<QEvent::Type>(QEvent::User + 1);
+class MidiInputEvent : public QEvent {
+public:
+    MidiInputEvent(const unsigned char *b, int n, double t) : QEvent(MidiInputEventType), len(n), when(t)
+    { m[0] = b[0]; m[1] = n > 1 ? b[1] : 0; m[2] = n > 2 ? b[2] : 0; }
+    unsigned char m[3]; int len; double when;
+};
+
+struct PlayerStats {
+    QString username, device;
+    int program = 0, channel = -1;
+    std::deque<double> delays;
+    int late = 0, notes = 0;
+};
+
+static const QList<QPair<int, QString>> &instruments()
+{
+    static const QList<QPair<int, QString>> l = {
+        {0, "Piano"}, {4, "Electric piano"}, {11, "Vibraphone"}, {16, "Organ"}, {24, "Nylon guitar"}, {29, "Overdrive guitar"},
+        {33, "Bass"}, {40, "Violin"}, {48, "Strings"}, {56, "Trumpet"}, {65, "Sax"}, {73, "Flute"}, {80, "Square lead"},
+        {81, "Saw lead"}, {89, "Warm pad"}, {118, "Synth drum"}};
+    return l;
+}
+static QString instrumentName(int p)
+{
+    for (const auto &i : instruments()) if (i.first == p) return i.second;
+    return QString("program %1").arg(p);
+}
+
+struct TestOptions {
+    bool enabled = false;
+    QString server, user, password, join, create, device, report, screenshot;
+    int program = 0, buffer = 40, play = 0, seconds = 10;
+};
+
+// ------------------------------------------------------------------------------------------- window
+class MainWindow : public QWidget {
+public:
+    explicit MainWindow(const TestOptions &t, QWidget *parent = nullptr);
+    ~MainWindow() override;
 
 protected:
     bool event(QEvent *e) override;
 
 private:
-    QUrl buildUrl(const QString &action,
-                  const QVector<QPair<QString, QString>> &extra = QVector<QPair<QString, QString>>());
-
-    QJsonObject parseJsonReply(QNetworkReply *reply);
-
-    void log(const QString &msg);
-    void addEvent(const QString &msg);
+    // network
+    QNetworkReply *api(const QString &action, const QJsonObject *body = nullptr,
+                       const QList<QPair<QString, QString>> &query = {});
+    void onJson(QNetworkReply *r, std::function<void(const QJsonDocument &)> ok,
+                std::function<void(const QString &)> fail = nullptr);
+    QUrl urlFor(const QString &action, const QList<QPair<QString, QString>> &query = {}) const;
 
     void doLogin();
-    void doConnectDevice();
-
+    void doLogout();
+    void loadRooms();
+    void createRoom();
+    void joinRoom();
+    void enterRoom(const QJsonObject &room);
+    void connectDevice();
+    void syncClock(int samplesLeft = 5);
     void startPolling();
     void stopPolling();
-    void schedulePoll(int generation);
-    void processEvents(const QJsonArray &events);
+    void poll(int gen);
+    void handleEvents(const QJsonArray &events, double arrival);
+    void refreshPlayers();
 
-    void sendMidiToServer(int status, int data1, int data2);
-    void sendTestNote(bool noteOn);
+    // MIDI
+    void sendMidi(const unsigned char *m, int len, double whenSteady);
+    void flushOutbox();
+    void refreshMidiPorts();
+    void openInput();
+    void openOutput();
+    int channelFor(int deviceId, PlayerStats &p);
+    void output(const TimedMsg &m, double late);
+    void allNotesOff();
 
-    void browseWav();
     void uploadWav();
     void playSelectedWav();
+    void log(const QString &s);
+    void report(const QJsonObject &o);
+    void runTestStep();
 
-    void refreshLocalDevices();
-    void openLocalInput();
-    void openLocalOutput();
-    void closeLocalInput();
-    void closeLocalOutput();
-    void sendLocalOutput(int status, int data1, int data2);
+    double serverNow() const { return steadyMs() + m_offset; }
 
-#ifdef Q_OS_WIN
-    static void CALLBACK midiInCallback(HMIDIIN hMidiIn,
-                                        UINT wMsg,
-                                        DWORD_PTR dwInstance,
-                                        DWORD_PTR dwParam1,
-                                        DWORD_PTR dwParam2);
-#endif
+    // widgets
+    QLineEdit *m_server, *m_user, *m_pass, *m_newRoom, *m_joinCode, *m_device, *m_wavFile;
+    QPushButton *m_loginBtn, *m_logoutBtn, *m_createBtn, *m_joinBtn, *m_enterBtn, *m_copyBtn, *m_connectBtn;
+    QComboBox *m_rooms, *m_program, *m_in, *m_out;
+    QLabel *m_roomLabel, *m_status, *m_clockLabel;
+    QSpinBox *m_buffer, *m_channelSpin, *m_noteSpin, *m_velSpin;
+    QCheckBox *m_hearMe, *m_ownChannels;
+    QTableWidget *m_players;
+    QListWidget *m_events, *m_wavList;
+    QPlainTextEdit *m_logBox;
 
-private:
-    QNetworkAccessManager *m_net = nullptr;
-    QMediaPlayer *m_player = nullptr;
+    QNetworkAccessManager *m_net;
+    QMediaPlayer *m_player;
+    QSettings m_settings;
 
-    QLineEdit *m_serverEdit = nullptr;
-    QLineEdit *m_userEdit = nullptr;
-    QLineEdit *m_passEdit = nullptr;
-    QPushButton *m_loginBtn = nullptr;
-
-    QLineEdit *m_deviceEdit = nullptr;
-    QPushButton *m_deviceBtn = nullptr;
-    QLabel *m_deviceStatus = nullptr;
-
-    QComboBox *m_inCombo = nullptr;
-    QComboBox *m_outCombo = nullptr;
-    QPushButton *m_refreshMidiBtn = nullptr;
-    QPushButton *m_openInBtn = nullptr;
-    QPushButton *m_openOutBtn = nullptr;
-
-    QSpinBox *m_channelSpin = nullptr;
-    QSpinBox *m_noteSpin = nullptr;
-    QSpinBox *m_velSpin = nullptr;
-    QPushButton *m_noteOnBtn = nullptr;
-    QPushButton *m_noteOffBtn = nullptr;
-
-    QLineEdit *m_wavFileEdit = nullptr;
-    QPushButton *m_browseBtn = nullptr;
-    QPushButton *m_uploadBtn = nullptr;
-    QPushButton *m_playBtn = nullptr;
-
-    QListWidget *m_eventList = nullptr;
-    QListWidget *m_wavList = nullptr;
-    QPlainTextEdit *m_log = nullptr;
-
-    QString m_token;
-    int m_userId = 0;
+    QString m_token, m_username;
+    QJsonObject m_room;
     int m_deviceId = 0;
-    qint64 m_lastEventId = 0;
+    qint64 m_lastId = 0;
+    int m_pollGen = 0;
+    QPointer<QNetworkReply> m_pollReply;
+    double m_offset = 0, m_rtt = 0, m_bestRtt = 1e9, m_bestOffset = 0;
 
-    QNetworkReply *m_pollReply = nullptr;
-    int m_pollGeneration = 0;
+    QJsonArray m_outbox;
+    bool m_sending = false;
 
-#ifdef Q_OS_WIN
-    HMIDIIN m_in = nullptr;
-    HMIDIOUT m_out = nullptr;
-#endif
+    midiio::In m_midiIn;
+    midiio::Out m_midiOut;
+    std::mutex m_outMu;
+    Scheduler m_sched;
+    std::map<int, PlayerStats> m_stats;
+    unsigned m_usedChannels = 0;
+
+    TestOptions m_test;
+    int m_testStep = 0;
+    QFile m_reportFile;
+    std::mutex m_reportMu;
 };
 
-MainWindow::MainWindow(QWidget *parent)
-    : QWidget(parent)
+MainWindow::MainWindow(const TestOptions &t, QWidget *parent)
+    : QWidget(parent), m_settings(t.enabled ? "PHP-musica-test" : "PHP-musica", "client"), m_test(t)   // tests never touch your settings
 {
+    setWindowTitle("PHP-musica");
     m_net = new QNetworkAccessManager(this);
     m_player = new QMediaPlayer(this);
 
-    m_serverEdit = new QLineEdit("http://127.0.0.1/midi_relay.php", this);
-    m_userEdit = new QLineEdit("user1", this);
-    m_passEdit = new QLineEdit(this);
-    m_passEdit->setEchoMode(QLineEdit::Password);
-    m_loginBtn = new QPushButton("Login / Register", this);
+    m_server = new QLineEdit(m_settings.value("server", "http://127.0.0.1/musica/index.php").toString());
+    m_user = new QLineEdit(m_settings.value("user").toString());
+    m_pass = new QLineEdit; m_pass->setEchoMode(QLineEdit::Password);
+    m_loginBtn = new QPushButton("Log in / create account");
+    m_logoutBtn = new QPushButton("Log out");
 
-    m_deviceEdit = new QLineEdit(
-        QString("qt-%1").arg(QRandomGenerator::global()->bounded(9000) + 1000),
-        this
-    );
+    m_rooms = new QComboBox; m_rooms->setMinimumWidth(220);
+    m_enterBtn = new QPushButton("Enter room");
+    m_newRoom = new QLineEdit; m_newRoom->setPlaceholderText("new room name");
+    m_createBtn = new QPushButton("Create room");
+    m_joinCode = new QLineEdit; m_joinCode->setPlaceholderText("join code"); m_joinCode->setMaximumWidth(120);
+    m_joinBtn = new QPushButton("Join");
+    m_roomLabel = new QLabel("no room");
+    m_copyBtn = new QPushButton("Copy code");
 
-    m_deviceBtn = new QPushButton("Connect device", this);
-    m_deviceBtn->setEnabled(false);
+    m_device = new QLineEdit(m_settings.value("device", QString("qt-%1").arg(QRandomGenerator::global()->bounded(1000, 9999))).toString());
+    m_program = new QComboBox;
+    for (const auto &i : instruments()) m_program->addItem(i.second, i.first);
+    m_connectBtn = new QPushButton("Play in this room");
+    m_status = new QLabel("not playing");
 
-    m_deviceStatus = new QLabel("Not connected", this);
+    m_in = new QComboBox; m_out = new QComboBox;
+    m_in->setMinimumWidth(200); m_out->setMinimumWidth(200);
+    QPushButton *refreshBtn = new QPushButton("Refresh MIDI");
+    m_hearMe = new QCheckBox("send my playing to my output too");
+    m_ownChannels = new QCheckBox("own channel + instrument per player"); m_ownChannels->setChecked(true);
+    m_buffer = new QSpinBox; m_buffer->setRange(0, 500); m_buffer->setSuffix(" ms"); m_buffer->setValue(m_settings.value("buffer", 40).toInt());
 
-    m_inCombo = new QComboBox(this);
-    m_outCombo = new QComboBox(this);
-    m_refreshMidiBtn = new QPushButton("Refresh MIDI", this);
-    m_openInBtn = new QPushButton("Open In", this);
-    m_openOutBtn = new QPushButton("Open Out", this);
+    m_channelSpin = new QSpinBox; m_channelSpin->setRange(1, 16);
+    m_noteSpin = new QSpinBox; m_noteSpin->setRange(0, 127); m_noteSpin->setValue(60);
+    m_velSpin = new QSpinBox; m_velSpin->setRange(1, 127); m_velSpin->setValue(100);
+    QPushButton *noteOn = new QPushButton("Note on"), *noteOff = new QPushButton("Note off");
 
-    m_channelSpin = new QSpinBox(this);
-    m_channelSpin->setRange(1, 16);
-    m_channelSpin->setValue(1);
+    m_wavFile = new QLineEdit;
+    QPushButton *browse = new QPushButton("..."), *upload = new QPushButton("Share WAV"), *play = new QPushButton("Play selected WAV");
 
-    m_noteSpin = new QSpinBox(this);
-    m_noteSpin->setRange(0, 127);
-    m_noteSpin->setValue(60);
+    m_clockLabel = new QLabel;
+    m_players = new QTableWidget(0, 5);
+    m_players->setHorizontalHeaderLabels({"player", "device", "instrument", "delay to you", "late"});
+    m_players->horizontalHeader()->setStretchLastSection(true);
+    m_players->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    m_players->setMaximumHeight(150);
+    m_events = new QListWidget; m_wavList = new QListWidget; m_wavList->setMaximumHeight(90);
+    m_logBox = new QPlainTextEdit; m_logBox->setReadOnly(true); m_logBox->setMaximumBlockCount(1000);
 
-    m_velSpin = new QSpinBox(this);
-    m_velSpin->setRange(0, 127);
-    m_velSpin->setValue(100);
+    // layout
+    QVBoxLayout *v = new QVBoxLayout(this);
+    QFormLayout *f = new QFormLayout;
+    f->addRow("Server URL", m_server);
+    QHBoxLayout *lr = new QHBoxLayout; lr->addWidget(m_user); lr->addWidget(new QLabel("password")); lr->addWidget(m_pass);
+    lr->addWidget(m_loginBtn); lr->addWidget(m_logoutBtn);
+    f->addRow("Name", lr);
+    QHBoxLayout *rr = new QHBoxLayout; rr->addWidget(m_rooms); rr->addWidget(m_enterBtn); rr->addWidget(m_newRoom);
+    rr->addWidget(m_createBtn); rr->addWidget(m_joinCode); rr->addWidget(m_joinBtn);
+    f->addRow("Room", rr);
+    QHBoxLayout *cr = new QHBoxLayout; cr->addWidget(m_roomLabel, 1); cr->addWidget(m_copyBtn);
+    f->addRow("Current", cr);
+    QHBoxLayout *dr = new QHBoxLayout; dr->addWidget(m_device); dr->addWidget(new QLabel("instrument")); dr->addWidget(m_program);
+    dr->addWidget(m_connectBtn); dr->addWidget(m_status, 1);
+    f->addRow("Device", dr);
+    QHBoxLayout *mr = new QHBoxLayout; mr->addWidget(new QLabel("in")); mr->addWidget(m_in); mr->addWidget(new QLabel("out"));
+    mr->addWidget(m_out); mr->addWidget(refreshBtn); mr->addStretch(1);
+    f->addRow("MIDI", mr);
+    QHBoxLayout *br = new QHBoxLayout; br->addWidget(new QLabel("buffer")); br->addWidget(m_buffer); br->addWidget(m_ownChannels);
+    br->addWidget(m_hearMe); br->addStretch(1);
+    f->addRow("Playback", br);
+    QHBoxLayout *tr = new QHBoxLayout; tr->addWidget(new QLabel("channel")); tr->addWidget(m_channelSpin); tr->addWidget(new QLabel("note"));
+    tr->addWidget(m_noteSpin); tr->addWidget(new QLabel("velocity")); tr->addWidget(m_velSpin); tr->addWidget(noteOn); tr->addWidget(noteOff);
+    tr->addStretch(1);
+    f->addRow("Test note", tr);
+    QHBoxLayout *wr = new QHBoxLayout; wr->addWidget(m_wavFile); wr->addWidget(browse); wr->addWidget(upload); wr->addWidget(play);
+    f->addRow("WAV", wr);
+    v->addLayout(f);
+    QHBoxLayout *ph = new QHBoxLayout; ph->addWidget(new QLabel("<b>Players</b>")); ph->addWidget(m_clockLabel); ph->addStretch(1);
+    v->addLayout(ph);
+    v->addWidget(m_players);
+    v->addWidget(new QLabel("Shared WAVs")); v->addWidget(m_wavList);
+    v->addWidget(new QLabel("Events")); v->addWidget(m_events, 1);
+    v->addWidget(new QLabel("Log")); v->addWidget(m_logBox, 1);
+    resize(1000, 860);
 
-    m_noteOnBtn = new QPushButton("Note On", this);
-    m_noteOffBtn = new QPushButton("Note Off", this);
-
-    m_wavFileEdit = new QLineEdit(this);
-    m_browseBtn = new QPushButton("...", this);
-    m_uploadBtn = new QPushButton("Upload WAV", this);
-    m_playBtn = new QPushButton("Play selected WAV", this);
-
-    m_eventList = new QListWidget(this);
-    m_wavList = new QListWidget(this);
-    m_log = new QPlainTextEdit(this);
-    m_log->setReadOnly(true);
-
-    QVBoxLayout *mainLayout = new QVBoxLayout(this);
-
-    QFormLayout *connLayout = new QFormLayout;
-    connLayout->addRow("Server URL", m_serverEdit);
-    connLayout->addRow("Username", m_userEdit);
-    connLayout->addRow("Password", m_passEdit);
-    connLayout->addRow("", m_loginBtn);
-    connLayout->addRow("Device name", m_deviceEdit);
-    connLayout->addRow("", m_deviceBtn);
-    connLayout->addRow("Device status", m_deviceStatus);
-    mainLayout->addLayout(connLayout);
-
-    QHBoxLayout *midiRow = new QHBoxLayout;
-    midiRow->addWidget(new QLabel("Input", this));
-    midiRow->addWidget(m_inCombo);
-    midiRow->addWidget(m_openInBtn);
-    midiRow->addWidget(new QLabel("Output", this));
-    midiRow->addWidget(m_outCombo);
-    midiRow->addWidget(m_openOutBtn);
-    midiRow->addWidget(m_refreshMidiBtn);
-    midiRow->addStretch(1);
-    mainLayout->addLayout(midiRow);
-
-    QHBoxLayout *sendRow = new QHBoxLayout;
-    sendRow->addWidget(new QLabel("Channel", this));
-    sendRow->addWidget(m_channelSpin);
-    sendRow->addWidget(new QLabel("Note", this));
-    sendRow->addWidget(m_noteSpin);
-    sendRow->addWidget(new QLabel("Velocity", this));
-    sendRow->addWidget(m_velSpin);
-    sendRow->addWidget(m_noteOnBtn);
-    sendRow->addWidget(m_noteOffBtn);
-    sendRow->addStretch(1);
-    mainLayout->addLayout(sendRow);
-
-    QHBoxLayout *wavRow = new QHBoxLayout;
-    wavRow->addWidget(new QLabel("WAV file", this));
-    wavRow->addWidget(m_wavFileEdit);
-    wavRow->addWidget(m_browseBtn);
-    wavRow->addWidget(m_uploadBtn);
-    wavRow->addStretch(1);
-    mainLayout->addLayout(wavRow);
-
-    QHBoxLayout *playRow = new QHBoxLayout;
-    playRow->addWidget(m_playBtn);
-    playRow->addStretch(1);
-    mainLayout->addLayout(playRow);
-
-    mainLayout->addWidget(new QLabel("Events", this));
-    mainLayout->addWidget(m_eventList);
-
-    mainLayout->addWidget(new QLabel("Received WAVs", this));
-    mainLayout->addWidget(m_wavList);
-
-    mainLayout->addWidget(new QLabel("Log", this));
-    mainLayout->addWidget(m_log);
-
-    connect(m_loginBtn, &QPushButton::clicked, this, [this] {
-        doLogin();
+    connect(m_loginBtn, &QPushButton::clicked, this, [this] { doLogin(); });
+    connect(m_pass, &QLineEdit::returnPressed, this, [this] { doLogin(); });
+    connect(m_logoutBtn, &QPushButton::clicked, this, [this] { doLogout(); });
+    connect(m_createBtn, &QPushButton::clicked, this, [this] { createRoom(); });
+    connect(m_joinBtn, &QPushButton::clicked, this, [this] { joinRoom(); });
+    connect(m_enterBtn, &QPushButton::clicked, this, [this] {
+        if (m_rooms->currentIndex() >= 0) enterRoom(QJsonDocument::fromJson(m_rooms->currentData().toByteArray()).object()); });
+    connect(m_copyBtn, &QPushButton::clicked, this, [this] { QApplication::clipboard()->setText(m_room["code"].toString()); });
+    connect(m_connectBtn, &QPushButton::clicked, this, [this] { connectDevice(); });
+    connect(refreshBtn, &QPushButton::clicked, this, [this] { refreshMidiPorts(); });
+    connect(m_in, QOverload<int>::of(&QComboBox::activated), this, [this](int) { openInput(); });
+    connect(m_out, QOverload<int>::of(&QComboBox::activated), this, [this](int) { openOutput(); });
+    connect(m_program, QOverload<int>::of(&QComboBox::activated), this, [this](int) {
+        if (!m_deviceId) return;
+        unsigned char pc[2] = { (unsigned char)(0xC0 | (m_channelSpin->value() - 1)), (unsigned char)m_program->currentData().toInt() };
+        sendMidi(pc, 2, steadyMs());
+        connectDevice();                       // tells the server (players list) about the new instrument
     });
+    connect(m_buffer, QOverload<int>::of(&QSpinBox::valueChanged), this, [this](int v) { m_settings.setValue("buffer", v); });
+    connect(noteOn, &QPushButton::clicked, this, [this] {
+        unsigned char m[3] = { (unsigned char)(0x90 | (m_channelSpin->value() - 1)), (unsigned char)m_noteSpin->value(), (unsigned char)m_velSpin->value() };
+        sendMidi(m, 3, steadyMs()); });
+    connect(noteOff, &QPushButton::clicked, this, [this] {
+        unsigned char m[3] = { (unsigned char)(0x80 | (m_channelSpin->value() - 1)), (unsigned char)m_noteSpin->value(), 0 };
+        sendMidi(m, 3, steadyMs()); });
+    connect(browse, &QPushButton::clicked, this, [this] {
+        QString p = QFileDialog::getOpenFileName(this, "Choose WAV", QString(), "WAV files (*.wav)");
+        if (!p.isEmpty()) m_wavFile->setText(p); });
+    connect(upload, &QPushButton::clicked, this, [this] { uploadWav(); });
+    connect(play, &QPushButton::clicked, this, [this] { playSelectedWav(); });
 
-    connect(m_deviceBtn, &QPushButton::clicked, this, [this] {
-        doConnectDevice();
-    });
+    QTimer *players = new QTimer(this);
+    connect(players, &QTimer::timeout, this, [this] { refreshPlayers(); });
+    players->start(3000);
+    QTimer *clock = new QTimer(this);
+    connect(clock, &QTimer::timeout, this, [this] { if (!m_token.isEmpty()) syncClock(); });
+    clock->start(15000);
+    QTimer *ping = new QTimer(this);
+    connect(ping, &QTimer::timeout, this, [this] {
+        if (!m_deviceId) return;
+        QJsonObject b{{"device_id", m_deviceId}};
+        QNetworkReply *r = api("ping", &b); connect(r, &QNetworkReply::finished, r, &QObject::deleteLater); });
+    ping->start(30000);
 
-    connect(m_refreshMidiBtn, &QPushButton::clicked, this, [this] {
-        refreshLocalDevices();
-    });
+    m_sched.start([this](const TimedMsg &m, double late) { output(m, late); });
+    refreshMidiPorts();
 
-    connect(m_openInBtn, &QPushButton::clicked, this, [this] {
-        openLocalInput();
-    });
-
-    connect(m_openOutBtn, &QPushButton::clicked, this, [this] {
-        openLocalOutput();
-    });
-
-    connect(m_noteOnBtn, &QPushButton::clicked, this, [this] {
-        sendTestNote(true);
-    });
-
-    connect(m_noteOffBtn, &QPushButton::clicked, this, [this] {
-        sendTestNote(false);
-    });
-
-    connect(m_browseBtn, &QPushButton::clicked, this, [this] {
-        browseWav();
-    });
-
-    connect(m_uploadBtn, &QPushButton::clicked, this, [this] {
-        uploadWav();
-    });
-
-    connect(m_playBtn, &QPushButton::clicked, this, [this] {
-        playSelectedWav();
-    });
-
-    connect(m_player, QOverload<QMediaPlayer::Error>::of(&QMediaPlayer::error),
-            this, [this](QMediaPlayer::Error e) {
-        if (e != QMediaPlayer::NoError) {
-            log("Media player error");
-        }
-    });
-
-    refreshLocalDevices();
-    log("Ready. Set server URL, login/register, then connect device.");
-
-    resize(1000, 800);
+    m_token = m_settings.value("token").toString();
+    m_username = m_settings.value("user").toString();
+    if (m_test.enabled) {
+        m_server->setText(m_test.server); m_user->setText(m_test.user); m_pass->setText(m_test.password);
+        m_device->setText(m_test.device); m_buffer->setValue(m_test.buffer);
+        m_program->setCurrentIndex(std::max(0, m_program->findData(m_test.program)));
+        m_token.clear();
+        if (!m_test.report.isEmpty()) { m_reportFile.setFileName(m_test.report); m_reportFile.open(QIODevice::WriteOnly | QIODevice::Truncate); }
+        QTimer::singleShot(0, this, [this] { runTestStep(); });
+        QTimer::singleShot(m_test.seconds * 1000, this, [this] {
+            refreshPlayers();
+            if (!m_test.screenshot.isEmpty()) grab().save(m_test.screenshot);
+            report(QJsonObject{{"type", "done"}, {"offset", m_offset}, {"rtt", m_rtt}});
+            qApp->quit(); });
+    } else if (!m_token.isEmpty()) {
+        log("Welcome back, " + m_username + ".");
+        loadRooms();
+        syncClock();
+    } else {
+        log("Enter the server URL, a name and a password (a new name creates an account).");
+    }
 }
 
 MainWindow::~MainWindow()
 {
     stopPolling();
-    closeLocalInput();
-    closeLocalOutput();
+    m_midiIn.close();
+    allNotesOff();
+    m_sched.stop();
+    std::lock_guard<std::mutex> l(m_outMu);
+    m_midiOut.close();
 }
 
-bool MainWindow::event(QEvent *e)
+// ------------------------------------------------------------------------------------------- network
+QUrl MainWindow::urlFor(const QString &action, const QList<QPair<QString, QString>> &query) const
 {
-    if (e->type() == MidiInputEventType) {
-        MidiInputEvent *me = static_cast<MidiInputEvent *>(e);
+    QUrl u(m_server->text().trimmed());
+    QUrlQuery q;
+    q.addQueryItem("action", action);
+    for (const auto &p : query) q.addQueryItem(p.first, p.second);
+    u.setQuery(q);
+    return u;
+}
 
-        addEvent(QString("Local MIDI -> 0x%1 %2 %3")
-                     .arg(me->status, 2, 16, QLatin1Char('0'))
-                     .arg(me->data1)
-                     .arg(me->data2));
-
-        sendMidiToServer(me->status, me->data1, me->data2);
-        return true;
+QNetworkReply *MainWindow::api(const QString &action, const QJsonObject *body, const QList<QPair<QString, QString>> &query)
+{
+    QNetworkRequest req(urlFor(action, query));
+    if (!m_token.isEmpty()) req.setRawHeader("Authorization", "Bearer " + m_token.toUtf8());
+    if (body) {
+        req.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
+        return m_net->post(req, QJsonDocument(*body).toJson(QJsonDocument::Compact));
     }
-
-    return QWidget::event(e);
+    return m_net->get(req);
 }
 
-QUrl MainWindow::buildUrl(const QString &action,
-                          const QVector<QPair<QString, QString>> &extra)
+void MainWindow::onJson(QNetworkReply *r, std::function<void(const QJsonDocument &)> ok, std::function<void(const QString &)> fail)
 {
-    QUrl url(m_serverEdit->text().trimmed());
-
-    QUrlQuery query;
-    query.addQueryItem("action", action);
-
-    for (const auto &p : extra) {
-        query.addQueryItem(p.first, p.second);
-    }
-
-    url.setQuery(query);
-    return url;
-}
-
-QJsonObject MainWindow::parseJsonReply(QNetworkReply *reply)
-{
-    QByteArray bytes = reply->readAll();
-
-    QJsonParseError err;
-    QJsonDocument doc = QJsonDocument::fromJson(bytes, &err);
-
-    if (reply->error() != QNetworkReply::NoError) {
-        QString msg = reply->errorString();
-
-        if (doc.isObject() && doc.object().contains("error")) {
-            msg = doc.object()["error"].toString();
+    connect(r, &QNetworkReply::finished, this, [this, r, ok, fail] {
+        r->deleteLater();
+        QJsonDocument d = QJsonDocument::fromJson(r->readAll());
+        if (r->error() != QNetworkReply::NoError) {
+            QString msg = d.isObject() && d.object().contains("error") ? d.object()["error"].toString() : r->errorString();
+            if (r->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt() == 401 && !m_token.isEmpty() && msg == "invalid token") {
+                log("Your login expired, please log in again.");
+                m_token.clear(); m_settings.remove("token"); stopPolling();
+            }
+            if (fail) fail(msg); else log("Error: " + msg);
+            return;
         }
-
-        return QJsonObject{{"__error", msg}};
-    }
-
-    if (doc.isObject()) {
-        return doc.object();
-    }
-
-    return QJsonObject{{"__error", QString("Invalid JSON: %1").arg(err.errorString())}};
-}
-
-void MainWindow::log(const QString &msg)
-{
-    m_log->appendPlainText(QDateTime::currentDateTime().toString("hh:mm:ss") + " " + msg);
-}
-
-void MainWindow::addEvent(const QString &msg)
-{
-    m_eventList->insertItem(0, QDateTime::currentDateTime().toString("hh:mm:ss") + " " + msg);
-
-    while (m_eventList->count() > 500) {
-        delete m_eventList->takeItem(m_eventList->count() - 1);
-    }
+        ok(d);
+    });
 }
 
 void MainWindow::doLogin()
 {
-    QJsonObject body;
-    body["username"] = m_userEdit->text().trimmed();
-    body["password"] = m_passEdit->text();
+    QJsonObject b{{"username", m_user->text().trimmed()}, {"password", m_pass->text()}};
+    m_token.clear();
+    m_settings.setValue("server", m_server->text().trimmed());
+    onJson(api("login", &b), [this](const QJsonDocument &d) {
+        m_token = d.object()["token"].toString();
+        m_username = d.object()["username"].toString();
+        m_pass->clear();
+        if (!m_test.enabled) { m_settings.setValue("token", m_token); m_settings.setValue("user", m_username); }
+        log("Logged in as " + m_username);
+        syncClock();
+        if (m_test.enabled) runTestStep(); else loadRooms();
+    }, [this](const QString &e) { log("Login failed: " + e); if (m_test.enabled) report(QJsonObject{{"type", "error"}, {"error", e}}); });
+}
 
-    QNetworkRequest req(buildUrl("login"));
-    req.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
+void MainWindow::doLogout()
+{
+    if (!m_token.isEmpty()) { QJsonObject b; QNetworkReply *r = api("logout", &b); connect(r, &QNetworkReply::finished, r, &QObject::deleteLater); }
+    stopPolling(); allNotesOff();
+    m_token.clear(); m_deviceId = 0; m_room = QJsonObject();
+    m_settings.remove("token");
+    m_rooms->clear(); m_roomLabel->setText("no room"); m_status->setText("not playing");
+    log("Logged out.");
+}
 
-    QNetworkReply *reply = m_net->post(req, QJsonDocument(body).toJson(QJsonDocument::Compact));
-
-    connect(reply, &QNetworkReply::finished, this, [this, reply] {
-        reply->deleteLater();
-
-        QJsonObject obj = parseJsonReply(reply);
-
-        if (obj.contains("__error")) {
-            log("Login error: " + obj["__error"].toString());
-            return;
+void MainWindow::loadRooms()
+{
+    onJson(api("rooms"), [this](const QJsonDocument &d) {
+        m_rooms->clear();
+        for (const QJsonValue &v : d.array()) {
+            QJsonObject r = v.toObject();
+            m_rooms->addItem(r["name"].toString() + "  [" + r["code"].toString() + "]", QJsonDocument(r).toJson(QJsonDocument::Compact));
         }
-
-        m_token = obj["token"].toString();
-        m_userId = obj["user_id"].toInt();
-
-        log("Logged in as " + obj["username"].toString());
-        m_deviceBtn->setEnabled(true);
+        log(QString("%1 room(s). Create one, join with a code, or enter one of yours.").arg(m_rooms->count()));
     });
 }
 
-void MainWindow::doConnectDevice()
+void MainWindow::createRoom()
 {
-    if (m_token.isEmpty()) {
-        log("Login first.");
-        return;
-    }
+    QJsonObject b{{"name", m_newRoom->text().trimmed()}};
+    onJson(api("room_create", &b), [this](const QJsonDocument &d) { enterRoom(d.object()); loadRooms(); });
+}
 
-    QJsonObject body;
-    body["token"] = m_token;
-    body["device_name"] = m_deviceEdit->text().trimmed();
+void MainWindow::joinRoom()
+{
+    QJsonObject b{{"code", m_joinCode->text().trimmed()}};
+    onJson(api("room_join", &b), [this](const QJsonDocument &d) { enterRoom(d.object()); loadRooms(); },
+           [this](const QString &e) { log("Join failed: " + e); if (m_test.enabled) report(QJsonObject{{"type", "error"}, {"error", e}}); });
+}
 
-    QNetworkRequest req(buildUrl("device"));
-    req.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
+void MainWindow::enterRoom(const QJsonObject &room)
+{
+    stopPolling(); allNotesOff();
+    m_room = room; m_deviceId = 0; m_stats.clear(); m_usedChannels = 0;
+    m_roomLabel->setText(QString("%1   join code: %2").arg(room["name"].toString(), room["code"].toString()));
+    m_status->setText("press \"Play in this room\"");
+    log("Room " + room["name"].toString() + " (code " + room["code"].toString() + ")");
+    if (m_test.enabled) { report(QJsonObject{{"type", "room"}, {"code", room["code"]}, {"room_id", room["room_id"]}}); runTestStep(); }
+}
 
-    QNetworkReply *reply = m_net->post(req, QJsonDocument(body).toJson(QJsonDocument::Compact));
-
-    connect(reply, &QNetworkReply::finished, this, [this, reply] {
-        reply->deleteLater();
-
-        QJsonObject obj = parseJsonReply(reply);
-
-        if (obj.contains("__error")) {
-            log("Device error: " + obj["__error"].toString());
-            return;
+void MainWindow::connectDevice()
+{
+    if (m_room.isEmpty()) { log("Enter a room first."); return; }
+    QJsonObject b{{"room_id", m_room["room_id"]}, {"device_name", m_device->text().trimmed()}, {"program", m_program->currentData().toInt()}};
+    bool first = (m_deviceId == 0);
+    onJson(api("device", &b), [this, first](const QJsonDocument &d) {
+        QJsonObject o = d.object();
+        m_deviceId = o["device_id"].toInt();
+        m_settings.setValue("device", o["name"].toString());
+        m_status->setText(QString("playing as \"%1\" (%2)").arg(o["name"].toString(), instrumentName(o["program"].toInt())));
+        if (first) {
+            m_lastId = (qint64)o["last_event_id"].toDouble();
+            startPolling();
+            refreshPlayers();
+            log("Playing in the room as " + o["name"].toString());
+            if (m_test.enabled) { report(QJsonObject{{"type", "device"}, {"device_id", m_deviceId}}); runTestStep(); }
         }
-
-        int deviceId = obj["device_id"].toInt();
-        if (deviceId <= 0) {
-            log("Bad device id");
-            return;
-        }
-
-        stopPolling();
-
-        m_deviceId = deviceId;
-        m_lastEventId = obj["last_event_id"].toVariant().toLongLong();
-
-        m_deviceStatus->setText(
-            QString("Device ID %1 (%2)")
-                .arg(m_deviceId)
-                .arg(obj["name"].toString())
-        );
-
-        log("Connected device id " + QString::number(m_deviceId));
-        startPolling();
     });
 }
 
-void MainWindow::startPolling()
+// NTP-style: the sample with the smallest round trip gives the best offset
+void MainWindow::syncClock(int samplesLeft)
 {
-    if (m_token.isEmpty() || m_deviceId <= 0) {
-        return;
-    }
-
-    ++m_pollGeneration;
-    schedulePoll(m_pollGeneration);
+    if (samplesLeft == 5) m_bestRtt = 1e9;
+    double t0 = steadyMs();
+    QNetworkReply *r = api("time");
+    connect(r, &QNetworkReply::finished, this, [this, r, t0, samplesLeft] {
+        r->deleteLater();
+        double t1 = steadyMs();
+        double now = QJsonDocument::fromJson(r->readAll()).object()["now"].toDouble();
+        if (r->error() == QNetworkReply::NoError && now > 0 && t1 - t0 < m_bestRtt) {
+            m_bestRtt = t1 - t0; m_bestOffset = now - (t0 + t1) / 2;
+        }
+        if (samplesLeft > 1) { syncClock(samplesLeft - 1); return; }
+        if (m_bestRtt < 1e9) {
+            m_offset = m_bestOffset; m_rtt = m_bestRtt;
+            m_clockLabel->setText(QString("your ping to the server: %1 ms").arg(m_rtt, 0, 'f', 0));
+        }
+    });
 }
 
+void MainWindow::startPolling() { ++m_pollGen; poll(m_pollGen); }
 void MainWindow::stopPolling()
 {
-    ++m_pollGeneration;
-
-    if (m_pollReply) {
-        m_pollReply->disconnect(this);
-        m_pollReply->abort();
-        m_pollReply->deleteLater();
-        m_pollReply = nullptr;
-    }
+    ++m_pollGen;
+    if (m_pollReply) { m_pollReply->disconnect(this); m_pollReply->abort(); m_pollReply->deleteLater(); m_pollReply = nullptr; }
 }
 
-void MainWindow::schedulePoll(int generation)
+void MainWindow::poll(int gen)
 {
-    if (generation != m_pollGeneration || m_pollReply || m_token.isEmpty() || m_deviceId <= 0) {
-        return;
-    }
-
-    QVector<QPair<QString, QString>> query;
-    query.append({"token", m_token});
-    query.append({"after", QString::number(m_lastEventId)});
-    query.append({"exclude_device", QString::number(m_deviceId)});
-    query.append({"timeout", "20"});
-
-    QNetworkRequest req(buildUrl("events", query));
-    m_pollReply = m_net->get(req);
-
-    QNetworkReply *reply = m_pollReply;
-
-    // Safety abort if the server does not return from long poll.
-    QTimer::singleShot(30000, reply, [reply] {
-        reply->abort();
-    });
-
-    connect(reply, &QNetworkReply::finished, this, [this, generation, reply] {
-        if (m_pollReply == reply) {
-            m_pollReply = nullptr;
-        }
-
-        QByteArray data = reply->readAll();
-        QNetworkReply::NetworkError err = reply->error();
-        QString errString = reply->errorString();
-
-        reply->deleteLater();
-
-        if (generation != m_pollGeneration) {
-            return;
-        }
-
-        if (err == QNetworkReply::NoError) {
-            QJsonDocument doc = QJsonDocument::fromJson(data);
-
-            if (doc.isArray()) {
-                processEvents(doc.array());
-            }
-
-            QTimer::singleShot(0, this, [this, generation] {
-                if (generation == m_pollGeneration) {
-                    schedulePoll(generation);
-                }
-            });
+    if (gen != m_pollGen || m_pollReply || m_token.isEmpty() || !m_deviceId) return;
+    QNetworkReply *r = api("events", nullptr, {{"room_id", QString::number(m_room["room_id"].toInt())},
+                                               {"after", QString::number(m_lastId)}, {"timeout", "20"},
+                                               {"exclude_device", QString::number(m_deviceId)}});
+    m_pollReply = r;
+    QTimer::singleShot(35000, r, [r] { r->abort(); });      // the server answers within ~20 s
+    connect(r, &QNetworkReply::finished, this, [this, r, gen] {
+        double arrival = steadyMs();
+        if (m_pollReply == r) m_pollReply = nullptr;
+        r->deleteLater();
+        if (gen != m_pollGen) return;
+        QByteArray data = r->readAll();
+        if (r->error() == QNetworkReply::NoError) {
+            QJsonObject o = QJsonDocument::fromJson(data).object();
+            m_lastId = std::max(m_lastId, (qint64)o["last_id"].toDouble());
+            handleEvents(o["events"].toArray(), arrival);
+            poll(gen);
         } else {
-            log("Poll error: " + errString);
-
-            QTimer::singleShot(1000, this, [this, generation] {
-                if (generation == m_pollGeneration) {
-                    schedulePoll(generation);
-                }
-            });
+            int code = r->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            log(QString("Connection problem (%1), retrying in 1 s").arg(code ? QString::number(code) : r->errorString()));
+            if (code == 401 || code == 403) return;
+            QTimer::singleShot(1000, this, [this, gen] { poll(gen); });
         }
     });
 }
 
-void MainWindow::processEvents(const QJsonArray &events)
+int MainWindow::channelFor(int deviceId, PlayerStats &p)
 {
-    for (const QJsonValue &val : events) {
-        QJsonObject e = val.toObject();
+    Q_UNUSED(deviceId);
+    if (p.channel >= 0) return p.channel;
+    for (int c = 0; c < 16; c++) {                   // a free channel, never 10 (index 9, drums)
+        if (c == 9 || (m_usedChannels & (1u << c))) continue;
+        m_usedChannels |= (1u << c); p.channel = c; break;
+    }
+    if (p.channel < 0) p.channel = 0;                // more than 15 players: share channel 1
+    return p.channel;
+}
 
-        qint64 id = e["id"].toVariant().toLongLong();
-        if (id > m_lastEventId) {
-            m_lastEventId = id;
+void MainWindow::handleEvents(const QJsonArray &events, double arrival)
+{
+    const double buffer = m_buffer->value();
+    for (const QJsonValue &v : events) {
+        QJsonObject e = v.toObject();
+        int dev = e["device_id"].toInt();
+        QString who = e["username"].toString() + "/" + e["device_name"].toString();
+        if (e["type"].toString() == "wav") {
+            QListWidgetItem *it = new QListWidgetItem(QString("%1: %2 (%3 KB)").arg(who, e["filename"].toString()).arg(e["size"].toInt() / 1024));
+            it->setData(Qt::UserRole, e["url"].toString());
+            m_wavList->insertItem(0, it);
+            log(who + " shared " + e["filename"].toString());
+            continue;
         }
+        if (e["type"].toString() != "midi") continue;
+        PlayerStats &p = m_stats[dev];
+        p.username = e["username"].toString(); p.device = e["device_name"].toString();
+        unsigned char m[3] = { (unsigned char)e["status"].toInt(), (unsigned char)e["data1"].toInt(), (unsigned char)e["data2"].toInt() };
+        int len = midiio::channelMessageLength(m[0]);
+        if (!len) continue;
+        double t = e["t"].toDouble();
+        double delay = (arrival + m_offset) - t;            // played there -> arrived here (server clock)
+        p.delays.push_back(delay); if (p.delays.size() > 30) p.delays.pop_front();
+        p.notes++;
+        double due = t - m_offset + buffer;                 // when to play it, on our clock
+        bool late = due < arrival;
+        if (late) { p.late++; due = arrival; }
 
-        QString type = e["type"].toString();
-        QString deviceName = e["device_name"].toString();
-
-        if (type == "midi") {
-            int status = e["status"].toInt();
-            int data1 = e["data1"].toInt();
-            int data2 = e["data2"].toInt();
-
-            addEvent(QString("MIDI from %1: 0x%2 %3 %4")
-                         .arg(deviceName)
-                         .arg(status, 2, 16, QLatin1Char('0'))
-                         .arg(data1)
-                         .arg(data2));
-
-            sendLocalOutput(status, data1, data2);
-        } else if (type == "wav") {
-            int wavId = e["wav_id"].toInt();
-            QString filename = e["filename"].toString();
-
-            addEvent(QString("WAV from %1: %2").arg(deviceName).arg(filename));
-
-            QListWidgetItem *item = new QListWidgetItem(
-                QString("%1 (id %2)").arg(filename).arg(wavId)
-            );
-
-            item->setData(Qt::UserRole, wavId);
-            m_wavList->insertItem(0, item);
+        int program = e["program"].toInt();
+        if ((m[0] & 0xF0) == 0xC0) program = m[1];
+        if (m_ownChannels->isChecked() && (m[0] & 0x0F) != 9) {
+            int ch = channelFor(dev, p);
+            if (program != p.program || (m[0] & 0xF0) == 0xC0 || p.notes == 1) {   // set this player's instrument
+                p.program = program;
+                unsigned char pc[2] = { (unsigned char)(0xC0 | ch), (unsigned char)program };
+                m_sched.at(due - 0.01, pc, 2);
+            }
+            m[0] = (unsigned char)((m[0] & 0xF0) | ch);
+            if ((m[0] & 0xF0) == 0xC0) continue;            // program change already sent above
+        } else {
+            p.program = program;
         }
+        m_sched.at(due, m, len);
+        if (m_events->count() > 400) delete m_events->takeItem(m_events->count() - 1);
+        m_events->insertItem(0, QString("%1  %2 %3 %4   delay %5 ms%6").arg(who).arg(m[0], 2, 16, QLatin1Char('0'))
+                                    .arg(m[1]).arg(m[2]).arg(delay, 0, 'f', 0).arg(late ? "  LATE" : ""));
+        if (m_test.enabled)
+            report(QJsonObject{{"type", "midi"}, {"from", e["device_name"]}, {"status", e["status"]}, {"data1", m[1]}, {"data2", m[2]},
+                               {"delay", delay}, {"late", late}, {"t", t}, {"due_in", due - arrival}});
     }
 }
 
-void MainWindow::sendMidiToServer(int status, int data1, int data2)
+static double medianOf(std::deque<double> d)
 {
-    if (m_token.isEmpty() || m_deviceId <= 0) {
-        return;
-    }
+    if (d.empty()) return -1;
+    std::sort(d.begin(), d.end());
+    return d[d.size() / 2];
+}
 
-    QJsonObject body;
-    body["token"] = m_token;
-    body["device_id"] = m_deviceId;
-    body["status"] = status;
-    body["data1"] = data1;
-    body["data2"] = data2;
-
-    QNetworkRequest req(buildUrl("midi"));
-    req.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
-
-    QNetworkReply *reply = m_net->post(req, QJsonDocument(body).toJson(QJsonDocument::Compact));
-
-    connect(reply, &QNetworkReply::finished, this, [this, reply] {
-        reply->deleteLater();
-
-        if (reply->error() != QNetworkReply::NoError) {
-            log("MIDI send error: " + reply->errorString());
+void MainWindow::refreshPlayers()
+{
+    if (m_token.isEmpty() || m_room.isEmpty()) return;
+    onJson(api("devices", nullptr, {{"room_id", QString::number(m_room["room_id"].toInt())}}), [this](const QJsonDocument &d) {
+        QJsonArray a = d.array();
+        m_players->setRowCount(a.size());
+        int row = 0;
+        for (const QJsonValue &v : a) {
+            QJsonObject o = v.toObject();
+            int dev = o["device_id"].toInt();
+            bool me = dev == m_deviceId;
+            auto it = m_stats.find(dev);
+            double med = it != m_stats.end() ? medianOf(it->second.delays) : -1;
+            QStringList cells = { o["username"].toString(), o["name"].toString() + (me ? " (you)" : ""), instrumentName(o["program"].toInt()),
+                                  me ? "-" : med < 0 ? "no notes yet" : QString("%1 ms").arg(med, 0, 'f', 0),
+                                  me || it == m_stats.end() ? "" : QString::number(it->second.late) };
+            for (int c = 0; c < 5; c++) {
+                QTableWidgetItem *item = new QTableWidgetItem(cells[c]);
+                if (c == 3 && med >= 0 && !me) item->setForeground(med < 60 ? QColor(0, 140, 0) : med < 120 ? QColor(180, 120, 0) : QColor(200, 0, 0));
+                m_players->setItem(row, c, item);
+            }
+            row++;
         }
-    });
+        m_players->resizeColumnsToContents();
+    }, [](const QString &) {});
 }
 
-void MainWindow::sendTestNote(bool noteOn)
+// ------------------------------------------------------------------------------------------- MIDI
+bool MainWindow::event(QEvent *e)
 {
-    if (m_deviceId <= 0) {
-        log("Connect device first.");
-        return;
+    if (e->type() == MidiInputEventType) {
+        MidiInputEvent *me = static_cast<MidiInputEvent *>(e);
+        sendMidi(me->m, me->len, me->when);
+        return true;
     }
-
-    int channel = m_channelSpin->value() - 1;
-    int status = (noteOn ? 0x90 : 0x80) | channel;
-    int note = m_noteSpin->value();
-    int vel = noteOn ? m_velSpin->value() : 0;
-
-    sendMidiToServer(status, note, vel);
-
-    addEvent(QString("Sent test %1: 0x%2 %3 %4")
-                 .arg(noteOn ? "Note On" : "Note Off")
-                 .arg(status, 2, 16, QLatin1Char('0'))
-                 .arg(note)
-                 .arg(vel));
+    return QWidget::event(e);
 }
 
-void MainWindow::browseWav()
+void MainWindow::sendMidi(const unsigned char *m, int len, double whenSteady)
 {
-    QString path = QFileDialog::getOpenFileName(
-        this,
-        "Choose WAV file",
-        QString(),
-        "WAV files (*.wav)"
-    );
-
-    if (!path.isEmpty()) {
-        m_wavFileEdit->setText(path);
-    }
+    if (m_hearMe->isChecked()) m_sched.at(steadyMs(), m, len);
+    if (!m_deviceId) return;
+    QJsonObject ev{{"status", m[0]}, {"data1", len > 1 ? m[1] : 0}, {"data2", len > 2 ? m[2] : 0}, {"t", whenSteady + m_offset}};
+    m_outbox.append(ev);
+    flushOutbox();
 }
 
+// one request in flight; whatever piles up meanwhile goes out together
+void MainWindow::flushOutbox()
+{
+    if (m_sending || m_outbox.isEmpty() || !m_deviceId) return;
+    QJsonArray batch;
+    while (!m_outbox.isEmpty() && batch.size() < 256) { batch.append(m_outbox.first()); m_outbox.removeFirst(); }
+    QJsonObject b{{"device_id", m_deviceId}, {"events", batch}};
+    m_sending = true;
+    onJson(api("midi", &b), [this](const QJsonDocument &) { m_sending = false; flushOutbox(); },
+           [this](const QString &e) { m_sending = false; log("Send failed: " + e); flushOutbox(); });
+}
+
+void MainWindow::refreshMidiPorts()
+{
+    m_in->clear(); m_out->clear();
+    m_in->addItem("(no MIDI input)", -1);
+    m_out->addItem("(no MIDI output)", -1);
+    std::vector<std::string> ins = midiio::inputs(), outs = midiio::outputs();
+    for (size_t i = 0; i < ins.size(); i++) m_in->addItem(QString::fromStdString(ins[i]), (int)i);
+    for (size_t i = 0; i < outs.size(); i++) m_out->addItem(QString::fromStdString(outs[i]), (int)i);
+    log(QString("MIDI: %1 input(s), %2 output(s). Pick them from the lists.").arg(ins.size()).arg(outs.size()));
+}
+
+void MainWindow::openInput()
+{
+    m_midiIn.close();
+    int idx = m_in->currentData().toInt();
+    if (idx < 0) return;
+    std::string err;
+    bool ok = m_midiIn.open(idx, [this](const unsigned char *m, int len) {
+        QCoreApplication::postEvent(this, new MidiInputEvent(m, len, steadyMs()));   // driver thread -> GUI thread
+    }, &err);
+    log(ok ? "MIDI input: " + m_in->currentText() : "MIDI input failed: " + QString::fromStdString(err));
+}
+
+void MainWindow::openOutput()
+{
+    allNotesOff();
+    std::lock_guard<std::mutex> l(m_outMu);
+    m_midiOut.close();
+    int idx = m_out->currentData().toInt();
+    if (idx < 0) return;
+    std::string err;
+    bool ok = m_midiOut.open(idx, &err);
+    log(ok ? "MIDI output: " + m_out->currentText() : "MIDI output failed: " + QString::fromStdString(err));
+    m_usedChannels = 0;
+    for (auto &s : m_stats) s.second.channel = -1, s.second.notes = 0;   // instruments are sent again
+}
+
+// runs on the timing thread at the planned moment
+void MainWindow::output(const TimedMsg &m, double late)
+{
+    { std::lock_guard<std::mutex> l(m_outMu); m_midiOut.send(m.b, m.len); }
+    if (m_test.enabled)
+        report(QJsonObject{{"type", "played"}, {"status", m.b[0]}, {"data1", m.b[1]}, {"due", m.due + m_offset}, {"jitter", late}});
+}
+
+void MainWindow::allNotesOff()
+{
+    std::lock_guard<std::mutex> l(m_outMu);
+    m_sched.clear();
+    for (int c = 0; c < 16; c++) { unsigned char m[3] = { (unsigned char)(0xB0 | c), 123, 0 }; m_midiOut.send(m, 3); }
+}
+
+// ------------------------------------------------------------------------------------------- WAV
 void MainWindow::uploadWav()
 {
-    QString path = m_wavFileEdit->text().trimmed();
-
-    if (path.isEmpty() || !QFile::exists(path)) {
-        log("Choose a WAV file first.");
-        return;
-    }
-
-    if (m_token.isEmpty() || m_deviceId <= 0) {
-        log("Connect device first.");
-        return;
-    }
-
-    QHttpMultiPart *multiPart = new QHttpMultiPart(QHttpMultiPart::FormDataType);
-
-    QHttpPart tokenPart;
-    tokenPart.setHeader(QNetworkRequest::ContentDispositionHeader,
-                        QVariant(QStringLiteral("form-data; name=\"token\"")));
-    tokenPart.setBody(m_token.toUtf8());
-
-    QHttpPart devicePart;
-    devicePart.setHeader(QNetworkRequest::ContentDispositionHeader,
-                         QVariant(QStringLiteral("form-data; name=\"device_id\"")));
-    devicePart.setBody(QString::number(m_deviceId).toUtf8());
-
+    QString path = m_wavFile->text().trimmed();
+    if (path.isEmpty() || !QFile::exists(path)) { log("Choose a WAV file first."); return; }
+    if (!m_deviceId) { log("Press \"Play in this room\" first."); return; }
     QFile *file = new QFile(path);
-
-    if (!file->open(QIODevice::ReadOnly)) {
-        delete file;
-        delete multiPart;
-        log("Cannot open WAV file.");
-        return;
-    }
-
-    QHttpPart filePart;
-    filePart.setHeader(QNetworkRequest::ContentTypeHeader, QVariant(QStringLiteral("audio/wav")));
-    filePart.setHeader(QNetworkRequest::ContentDispositionHeader,
-                       QVariant(QStringLiteral("form-data; name=\"file\"; filename=\"%1\"")
-                                    .arg(QFileInfo(path).fileName())));
-
-    filePart.setBodyDevice(file);
-    file->setParent(multiPart);
-
-    multiPart->append(tokenPart);
-    multiPart->append(devicePart);
-    multiPart->append(filePart);
-
-    QNetworkRequest req(buildUrl("wav"));
-
-    QNetworkReply *reply = m_net->post(req, multiPart);
-    multiPart->setParent(reply);
-
-    connect(reply, &QNetworkReply::finished, this, [this, reply] {
-        reply->deleteLater();
-
-        if (reply->error() == QNetworkReply::NoError) {
-            log("WAV uploaded.");
-        } else {
-            log("WAV upload error: " + reply->errorString());
-        }
+    if (!file->open(QIODevice::ReadOnly)) { delete file; log("Cannot open the file."); return; }
+    QHttpMultiPart *mp = new QHttpMultiPart(QHttpMultiPart::FormDataType);
+    QHttpPart dev; dev.setHeader(QNetworkRequest::ContentDispositionHeader, QVariant("form-data; name=\"device_id\""));
+    dev.setBody(QByteArray::number(m_deviceId));
+    QHttpPart fp;
+    fp.setHeader(QNetworkRequest::ContentTypeHeader, QVariant("audio/wav"));
+    fp.setHeader(QNetworkRequest::ContentDispositionHeader,
+                 QVariant(QString("form-data; name=\"file\"; filename=\"%1\"").arg(QFileInfo(path).fileName().replace('"', '_'))));
+    fp.setBodyDevice(file); file->setParent(mp);
+    mp->append(dev); mp->append(fp);
+    QNetworkRequest req(urlFor("wav"));
+    req.setRawHeader("Authorization", "Bearer " + m_token.toUtf8());
+    QNetworkReply *r = m_net->post(req, mp);
+    mp->setParent(r);
+    onJson(r, [this](const QJsonDocument &d) {
+        QJsonObject o = d.object();
+        QListWidgetItem *it = new QListWidgetItem(QString("you: %1 (%2 KB)").arg(o["filename"].toString()).arg(o["size"].toInt() / 1024));
+        it->setData(Qt::UserRole, o["url"].toString());
+        m_wavList->insertItem(0, it);
+        log("WAV shared.");
     });
 }
 
 void MainWindow::playSelectedWav()
 {
-    QListWidgetItem *item = m_wavList->currentItem();
-
-    if (!item) {
-        log("Select a WAV first.");
-        return;
-    }
-
-    int wavId = item->data(Qt::UserRole).toInt();
-
-    QVector<QPair<QString, QString>> query;
-    query.append({"id", QString::number(wavId)});
-    query.append({"token", m_token});
-
-    QUrl url = buildUrl("wav_file", query);
-
+    QListWidgetItem *it = m_wavList->currentItem();
+    if (!it) { log("Select a WAV first."); return; }
+    QString link = it->data(Qt::UserRole).toString();        // "?action=wav_file&id=..&exp=..&sig=.." (signed, no token)
+    QUrl u(m_server->text().trimmed());
+    u.setQuery(link.mid(1));
     m_player->stop();
-    m_player->setMedia(url);
+    m_player->setMedia(u);
     m_player->play();
-
-    log("Playing WAV id " + QString::number(wavId));
 }
 
-void MainWindow::refreshLocalDevices()
+// ------------------------------------------------------------------------------------------- misc
+void MainWindow::log(const QString &s)
 {
-    m_inCombo->clear();
-    m_outCombo->clear();
-
-#ifdef Q_OS_WIN
-    int inCount = (int)midiInGetNumDevs();
-
-    for (int i = 0; i < inCount; ++i) {
-        MIDIINCAPSA caps;
-        if (midiInGetDevCapsA(i, &caps, sizeof(caps)) == MMSYSERR_NOERROR) {
-            m_inCombo->addItem(QString::fromLocal8Bit(caps.szPname), i);
-        }
-    }
-
-    int outCount = (int)midiOutGetNumDevs();
-
-    for (int i = 0; i < outCount; ++i) {
-        MIDIOUTCAPSA caps;
-        if (midiOutGetDevCapsA(i, &caps, sizeof(caps)) == MMSYSERR_NOERROR) {
-            m_outCombo->addItem(QString::fromLocal8Bit(caps.szPname), i);
-        }
-    }
-
-    if (inCount == 0) {
-        m_inCombo->addItem("No MIDI inputs", -1);
-    }
-
-    if (outCount == 0) {
-        m_outCombo->addItem("No MIDI outputs", -1);
-    }
-#else
-    m_inCombo->addItem("Local MIDI disabled (Windows-only build)", -1);
-    m_outCombo->addItem("Local MIDI disabled (Windows-only build)", -1);
-#endif
+    m_logBox->appendPlainText(QDateTime::currentDateTime().toString("hh:mm:ss  ") + s);
+    if (m_test.enabled) report(QJsonObject{{"type", "log"}, {"text", s}});
 }
 
-void MainWindow::openLocalInput()
+void MainWindow::report(const QJsonObject &o)
 {
-#ifdef Q_OS_WIN
-    closeLocalInput();
-
-    if (m_inCombo->currentData().toInt() < 0) {
-        log("No MIDI input selected.");
-        return;
-    }
-
-    UINT id = (UINT)m_inCombo->currentData().toUInt();
-
-    MMRESULT r = midiInOpen(
-        &m_in,
-        id,
-        (DWORD_PTR)midiInCallback,
-        (DWORD_PTR)this,
-        CALLBACK_FUNCTION
-    );
-
-    if (r != MMSYSERR_NOERROR) {
-        log("midiInOpen failed.");
-        return;
-    }
-
-    r = midiInStart(m_in);
-
-    if (r != MMSYSERR_NOERROR) {
-        midiInClose(m_in);
-        m_in = nullptr;
-        log("midiInStart failed.");
-        return;
-    }
-
-    log("Opened local MIDI input: " + m_inCombo->currentText());
-#else
-    log("Local MIDI input not available in this build.");
-#endif
+    std::lock_guard<std::mutex> l(m_reportMu);
+    if (!m_reportFile.isOpen()) return;
+    QJsonObject x = o; x["at"] = steadyMs() + m_offset;
+    m_reportFile.write(QJsonDocument(x).toJson(QJsonDocument::Compact) + "\n");
+    m_reportFile.flush();
 }
 
-void MainWindow::openLocalOutput()
+// test mode: login -> join/create -> device -> (play N notes) ; the window does the same steps as the buttons
+void MainWindow::runTestStep()
 {
-#ifdef Q_OS_WIN
-    closeLocalOutput();
-
-    if (m_outCombo->currentData().toInt() < 0) {
-        log("No MIDI output selected.");
-        return;
+    switch (m_testStep++) {
+    case 0: doLogin(); break;
+    case 1:
+        if (!m_test.join.isEmpty()) { m_joinCode->setText(m_test.join); joinRoom(); }
+        else { m_newRoom->setText(m_test.create); createRoom(); }
+        break;
+    case 2: connectDevice(); break;
+    case 3:
+        QTimer::singleShot(1500, this, [this] {           // let the clock sync settle
+            for (int i = 0; i < m_test.play; i++) {
+                QTimer::singleShot(i * 150, this, [this, i] {
+                    unsigned char on[3] = {0x90, (unsigned char)(48 + i % 24), 100};
+                    sendMidi(on, 3, steadyMs());
+                    QTimer::singleShot(80, this, [this, i] { unsigned char off[3] = {0x80, (unsigned char)(48 + i % 24), 0}; sendMidi(off, 3, steadyMs()); });
+                });
+            }
+        });
+        break;
+    default: break;
     }
-
-    UINT id = (UINT)m_outCombo->currentData().toUInt();
-
-    MMRESULT r = midiOutOpen(
-        &m_out,
-        id,
-        0,
-        0,
-        CALLBACK_NULL
-    );
-
-    if (r != MMSYSERR_NOERROR) {
-        log("midiOutOpen failed.");
-        return;
-    }
-
-    log("Opened local MIDI output: " + m_outCombo->currentText());
-#else
-    log("Local MIDI output not available in this build.");
-#endif
 }
-
-void MainWindow::closeLocalInput()
-{
-#ifdef Q_OS_WIN
-    if (m_in) {
-        midiInStop(m_in);
-        midiInClose(m_in);
-        m_in = nullptr;
-        log("Closed local MIDI input.");
-    }
-#endif
-}
-
-void MainWindow::closeLocalOutput()
-{
-#ifdef Q_OS_WIN
-    if (m_out) {
-        midiOutClose(m_out);
-        m_out = nullptr;
-        log("Closed local MIDI output.");
-    }
-#endif
-}
-
-void MainWindow::sendLocalOutput(int status, int data1, int data2)
-{
-#ifdef Q_OS_WIN
-    if (!m_out) {
-        return;
-    }
-
-    DWORD msg =
-        (DWORD)(status & 0xFF) |
-        ((DWORD)(data1 & 0xFF) << 8) |
-        ((DWORD)(data2 & 0xFF) << 16);
-
-    midiOutShortMsg(m_out, msg);
-#else
-    Q_UNUSED(status);
-    Q_UNUSED(data1);
-    Q_UNUSED(data2);
-#endif
-}
-
-#ifdef Q_OS_WIN
-void CALLBACK MainWindow::midiInCallback(HMIDIIN hMidiIn,
-                                         UINT wMsg,
-                                         DWORD_PTR dwInstance,
-                                         DWORD_PTR dwParam1,
-                                         DWORD_PTR dwParam2)
-{
-    Q_UNUSED(hMidiIn);
-    Q_UNUSED(dwParam2);
-
-    if (wMsg != MIM_DATA) {
-        return;
-    }
-
-    MainWindow *self = reinterpret_cast<MainWindow *>(dwInstance);
-    if (!self) {
-        return;
-    }
-
-    int status = (int)(dwParam1 & 0xFF);
-    int data1 = (int)((dwParam1 >> 8) & 0xFF);
-    int data2 = (int)((dwParam1 >> 16) & 0xFF);
-
-    // Ignore active sensing / timing clock flood.
-    if (status == 0xFE || status == 0xF8) {
-        return;
-    }
-
-    QCoreApplication::postEvent(self, new MidiInputEvent(status, data1, data2));
-}
-#endif
 
 int main(int argc, char **argv)
 {
     QApplication app(argc, argv);
-
-    MainWindow w;
+    QApplication::setApplicationName("PHP-musica");
+    QCommandLineParser cl;
+    cl.addHelpOption();
+    for (const char *o : {"server", "user", "password", "join", "create", "device", "program", "buffer", "play", "seconds", "report", "screenshot"})
+        cl.addOption(QCommandLineOption(o, QString("test mode: ") + o, "value"));
+    cl.process(app);
+    TestOptions t;
+    if (cl.isSet("server")) {
+        t.enabled = true;
+        t.server = cl.value("server"); t.user = cl.value("user"); t.password = cl.value("password");
+        t.join = cl.value("join"); t.create = cl.value("create"); t.device = cl.value("device");
+        t.report = cl.value("report"); t.screenshot = cl.value("screenshot");
+        if (cl.isSet("program")) t.program = cl.value("program").toInt();
+        if (cl.isSet("buffer")) t.buffer = cl.value("buffer").toInt();
+        if (cl.isSet("play")) t.play = cl.value("play").toInt();
+        if (cl.isSet("seconds")) t.seconds = cl.value("seconds").toInt();
+    }
+    MainWindow w(t);
     w.show();
-
     return app.exec();
 }
