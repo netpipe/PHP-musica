@@ -8,6 +8,7 @@
     - Each other player gets their own MIDI channel + instrument on your output (drums stay on channel 10).
     - Players table: measured delay from each player to you, and how many notes arrived too late for the buffer.
     - WAV sharing within the room.
+    - Built-in FluidLite SoundFont synth (synth.h): hear everyone through the speakers without any MIDI gear.
 
     Build:  qmake && make        (see musica.pro)
     Test/automation mode (no window needed, e.g. QT_QPA_PLATFORM=offscreen):
@@ -48,6 +49,9 @@
 #include <QTimer>
 #include <QUrlQuery>
 #include <QVBoxLayout>
+#include <QSlider>
+#include <QDir>
+#include <QCoreApplication>
 
 #include <algorithm>
 #include <chrono>
@@ -57,8 +61,10 @@
 #include <mutex>
 #include <queue>
 #include <thread>
+#include <memory>
 
 #include "midiio.h"
+#include "synth.h"
 
 // ------------------------------------------------------------------------------------------- clock
 // one monotonic clock for everything; server time = steadyMs() + offset
@@ -161,7 +167,7 @@ static QString instrumentName(int p)
 
 struct TestOptions {
     bool enabled = false;
-    QString server, user, password, join, create, device, report, screenshot;
+    QString server, user, password, join, create, device, report, screenshot, soundfont;
     int program = 0, buffer = 40, play = 0, seconds = 10;
 };
 
@@ -205,6 +211,9 @@ private:
     int channelFor(int deviceId, PlayerStats &p);
     void output(const TimedMsg &m, double late);
     void allNotesOff();
+    void startSynth();
+    void loadSoundFont(const QString &path);
+    QString findSoundFont() const;
 
     void uploadWav();
     void playSelectedWav();
@@ -220,14 +229,20 @@ private:
     QComboBox *m_rooms, *m_program, *m_in, *m_out;
     QLabel *m_roomLabel, *m_status, *m_clockLabel;
     QSpinBox *m_buffer, *m_channelSpin, *m_noteSpin, *m_velSpin;
-    QCheckBox *m_hearMe, *m_ownChannels;
+    QCheckBox *m_hearMe, *m_ownChannels, *m_synthOn;
+    QLineEdit *m_sfPath;
+    QSlider *m_volume;
+    QSpinBox *m_audioBuf;
+    QLabel *m_synthStatus;
+    QString m_audioInfo;
     QTableWidget *m_players;
     QListWidget *m_events, *m_wavList;
     QPlainTextEdit *m_logBox;
 
     QNetworkAccessManager *m_net;
     QMediaPlayer *m_player;
-    QSettings m_settings;
+    std::unique_ptr<QSettings> m_settingsOwner;          // test mode: a throwaway file, never your real settings
+    QSettings &m_settings;
 
     QString m_token, m_username;
     QJsonObject m_room;
@@ -244,6 +259,10 @@ private:
     midiio::Out m_midiOut;
     std::mutex m_outMu;
     Scheduler m_sched;
+    FluidSynthDevice *m_synth = nullptr;
+    SynthOutput *m_audio = nullptr;
+    std::atomic<bool> m_useSynth{false};
+    std::atomic<int> m_synthMsgs{0};
     std::map<int, PlayerStats> m_stats;
     unsigned m_usedChannels = 0;
 
@@ -254,7 +273,10 @@ private:
 };
 
 MainWindow::MainWindow(const TestOptions &t, QWidget *parent)
-    : QWidget(parent), m_settings(t.enabled ? "PHP-musica-test" : "PHP-musica", "client"), m_test(t)   // tests never touch your settings
+    : QWidget(parent),
+      m_settingsOwner(t.enabled ? new QSettings(QDir::tempPath() + QString("/musica-test-%1.ini").arg(QCoreApplication::applicationPid()), QSettings::IniFormat)
+                                : new QSettings("PHP-musica", "client")),
+      m_settings(*m_settingsOwner), m_test(t)
 {
     setWindowTitle("PHP-musica");
     m_net = new QNetworkAccessManager(this);
@@ -284,8 +306,14 @@ MainWindow::MainWindow(const TestOptions &t, QWidget *parent)
     m_in = new QComboBox; m_out = new QComboBox;
     m_in->setMinimumWidth(200); m_out->setMinimumWidth(200);
     QPushButton *refreshBtn = new QPushButton("Refresh MIDI");
-    m_hearMe = new QCheckBox("send my playing to my output too");
+    m_hearMe = new QCheckBox("hear myself (my playing to my output / synth)");
     m_ownChannels = new QCheckBox("own channel + instrument per player"); m_ownChannels->setChecked(true);
+    m_synthOn = new QCheckBox("built-in synth (FluidLite)"); m_synthOn->setChecked(m_settings.value("synth", true).toBool());
+    m_sfPath = new QLineEdit(m_settings.value("soundfont").toString()); m_sfPath->setPlaceholderText("SoundFont .sf2 / .sf3");
+    QPushButton *sfBrowse = new QPushButton("...");
+    m_volume = new QSlider(Qt::Horizontal); m_volume->setRange(0, 100); m_volume->setValue(m_settings.value("volume", 60).toInt()); m_volume->setMaximumWidth(120);
+    m_audioBuf = new QSpinBox; m_audioBuf->setRange(5, 200); m_audioBuf->setSuffix(" ms"); m_audioBuf->setValue(m_settings.value("audiobuffer", 20).toInt());
+    m_synthStatus = new QLabel("synth off");
     m_buffer = new QSpinBox; m_buffer->setRange(0, 500); m_buffer->setSuffix(" ms"); m_buffer->setValue(m_settings.value("buffer", 40).toInt());
 
     m_channelSpin = new QSpinBox; m_channelSpin->setRange(1, 16);
@@ -326,6 +354,10 @@ MainWindow::MainWindow(const TestOptions &t, QWidget *parent)
     QHBoxLayout *br = new QHBoxLayout; br->addWidget(new QLabel("buffer")); br->addWidget(m_buffer); br->addWidget(m_ownChannels);
     br->addWidget(m_hearMe); br->addStretch(1);
     f->addRow("Playback", br);
+    QHBoxLayout *sr = new QHBoxLayout; sr->addWidget(m_synthOn); sr->addWidget(m_sfPath, 1); sr->addWidget(sfBrowse);
+    sr->addWidget(new QLabel("volume")); sr->addWidget(m_volume); sr->addWidget(new QLabel("audio buffer")); sr->addWidget(m_audioBuf);
+    f->addRow("Synth", sr);
+    f->addRow("", m_synthStatus);
     QHBoxLayout *tr = new QHBoxLayout; tr->addWidget(new QLabel("channel")); tr->addWidget(m_channelSpin); tr->addWidget(new QLabel("note"));
     tr->addWidget(m_noteSpin); tr->addWidget(new QLabel("velocity")); tr->addWidget(m_velSpin); tr->addWidget(noteOn); tr->addWidget(noteOff);
     tr->addStretch(1);
@@ -360,6 +392,13 @@ MainWindow::MainWindow(const TestOptions &t, QWidget *parent)
         connectDevice();                       // tells the server (players list) about the new instrument
     });
     connect(m_buffer, QOverload<int>::of(&QSpinBox::valueChanged), this, [this](int v) { m_settings.setValue("buffer", v); });
+    connect(m_synthOn, &QCheckBox::toggled, this, [this](bool on) { m_settings.setValue("synth", on); startSynth(); });
+    connect(sfBrowse, &QPushButton::clicked, this, [this] {
+        QString p = QFileDialog::getOpenFileName(this, "Choose a SoundFont", QFileInfo(m_sfPath->text()).absolutePath(), "SoundFonts (*.sf2 *.sf3)");
+        if (!p.isEmpty()) { m_sfPath->setText(p); loadSoundFont(p); } });
+    connect(m_sfPath, &QLineEdit::editingFinished, this, [this] { loadSoundFont(m_sfPath->text().trimmed()); });
+    connect(m_volume, &QSlider::valueChanged, this, [this](int v) { m_settings.setValue("volume", v); m_synth->setGain(v / 100.0f); });
+    connect(m_audioBuf, &QSpinBox::editingFinished, this, [this] { m_settings.setValue("audiobuffer", m_audioBuf->value()); startSynth(); });
     connect(noteOn, &QPushButton::clicked, this, [this] {
         unsigned char m[3] = { (unsigned char)(0x90 | (m_channelSpin->value() - 1)), (unsigned char)m_noteSpin->value(), (unsigned char)m_velSpin->value() };
         sendMidi(m, 3, steadyMs()); });
@@ -385,6 +424,9 @@ MainWindow::MainWindow(const TestOptions &t, QWidget *parent)
         QNetworkReply *r = api("ping", &b); connect(r, &QNetworkReply::finished, r, &QObject::deleteLater); });
     ping->start(30000);
 
+    m_synth = new FluidSynthDevice(44100);
+    m_synth->setGain(m_volume->value() / 100.0f);
+    m_audio = new SynthOutput(m_synth);
     m_sched.start([this](const TimedMsg &m, double late) { output(m, late); });
     refreshMidiPorts();
 
@@ -394,14 +436,21 @@ MainWindow::MainWindow(const TestOptions &t, QWidget *parent)
         m_server->setText(m_test.server); m_user->setText(m_test.user); m_pass->setText(m_test.password);
         m_device->setText(m_test.device); m_buffer->setValue(m_test.buffer);
         m_program->setCurrentIndex(std::max(0, m_program->findData(m_test.program)));
+        if (!m_test.soundfont.isEmpty()) { m_sfPath->setText(m_test.soundfont); m_synthOn->setChecked(true); }
         m_token.clear();
         if (!m_test.report.isEmpty()) { m_reportFile.setFileName(m_test.report); m_reportFile.open(QIODevice::WriteOnly | QIODevice::Truncate); }
         QTimer::singleShot(0, this, [this] { runTestStep(); });
         QTimer::singleShot(m_test.seconds * 1000, this, [this] {
             refreshPlayers();
             if (!m_test.screenshot.isEmpty()) grab().save(m_test.screenshot);
-            report(QJsonObject{{"type", "done"}, {"offset", m_offset}, {"rtt", m_rtt}});
+            report(QJsonObject{{"type", "done"}, {"offset", m_offset}, {"rtt", m_rtt}, {"synth_msgs", m_synthMsgs.load()},
+                               {"synth_frames", (double)m_synth->framesRendered()}, {"synth_on", m_useSynth.load()}});
             qApp->quit(); });
+    }
+    if (m_sfPath->text().isEmpty()) m_sfPath->setText(findSoundFont());
+    startSynth();
+    if (m_test.enabled) {
+        // the test steps were queued above
     } else if (!m_token.isEmpty()) {
         log("Welcome back, " + m_username + ".");
         loadRooms();
@@ -417,8 +466,18 @@ MainWindow::~MainWindow()
     m_midiIn.close();
     allNotesOff();
     m_sched.stop();
-    std::lock_guard<std::mutex> l(m_outMu);
-    m_midiOut.close();
+    m_useSynth = false;
+    delete m_audio;                                  // stops the audio thread first
+    delete m_synth;
+    {
+        std::lock_guard<std::mutex> l(m_outMu);
+        m_midiOut.close();
+    }
+    if (m_test.enabled) {                              // remove the throwaway test settings file
+        QString f = m_settings.fileName();
+        m_settingsOwner.reset();                       // (m_settings is not used after this)
+        QFile::remove(f);
+    }
 }
 
 // ------------------------------------------------------------------------------------------- network
@@ -532,6 +591,10 @@ void MainWindow::connectDevice()
         m_deviceId = o["device_id"].toInt();
         m_settings.setValue("device", o["name"].toString());
         m_status->setText(QString("playing as \"%1\" (%2)").arg(o["name"].toString(), instrumentName(o["program"].toInt())));
+        if (m_hearMe->isChecked()) {                     // my own instrument on my own channel, for hearing myself
+            unsigned char pc[2] = { (unsigned char)(0xC0 | (m_channelSpin->value() - 1)), (unsigned char)o["program"].toInt() };
+            m_sched.at(steadyMs(), pc, 2);
+        }
         if (first) {
             m_lastId = (qint64)o["last_event_id"].toDouble();
             startPolling();
@@ -769,6 +832,7 @@ void MainWindow::openOutput()
 void MainWindow::output(const TimedMsg &m, double late)
 {
     { std::lock_guard<std::mutex> l(m_outMu); m_midiOut.send(m.b, m.len); }
+    if (m_useSynth) { m_synth->midi(m.b, m.len); m_synthMsgs++; }
     if (m_test.enabled)
         report(QJsonObject{{"type", "played"}, {"status", m.b[0]}, {"data1", m.b[1]}, {"due", m.due + m_offset}, {"jitter", late}});
 }
@@ -778,6 +842,61 @@ void MainWindow::allNotesOff()
     std::lock_guard<std::mutex> l(m_outMu);
     m_sched.clear();
     for (int c = 0; c < 16; c++) { unsigned char m[3] = { (unsigned char)(0xB0 | c), 123, 0 }; m_midiOut.send(m, 3); }
+    if (m_synth) m_synth->allNotesOff();
+}
+
+// ------------------------------------------------------------------------------------------- built-in synth
+QString MainWindow::findSoundFont() const
+{
+    QStringList dirs = { QCoreApplication::applicationDirPath(), QDir::currentPath() };
+#ifdef Q_OS_MAC
+    dirs << QCoreApplication::applicationDirPath() + "/../Resources";
+#endif
+    for (const QString &d : dirs) {
+        QDir dir(d);
+        QStringList found = dir.entryList({"*.sf3", "*.sf2"}, QDir::Files, QDir::Size);   // biggest first = most instruments
+        if (!found.isEmpty()) return dir.absoluteFilePath(found.first());
+    }
+    return QString();
+}
+
+void MainWindow::loadSoundFont(const QString &path)
+{
+    if (path.isEmpty() || path == m_synth->soundFont()) return;
+    m_synthStatus->setText("synth: loading " + QFileInfo(path).fileName() + " ...");
+    // a big SoundFont takes seconds to load: done in the background, playing continues meanwhile
+    m_synth->loadSoundFontAsync(path, [this, path](bool ok, QString err, int n) {
+        QMetaObject::invokeMethod(this, [this, path, ok, err, n] {
+            if (ok) {
+                m_settings.setValue("soundfont", path);
+                log(QString("SoundFont %1: %2 instrument(s)%3").arg(QFileInfo(path).fileName()).arg(n)
+                        .arg(n < 16 ? " - for a different instrument per player use a General MIDI SoundFont" : ""));
+            } else {
+                log("SoundFont: " + err);
+            }
+            m_synthStatus->setText((m_useSynth ? "synth playing: " + m_audioInfo : QString("synth: ") + (ok ? "SoundFont loaded" : err))
+                                   + (ok ? QString("  |  %1 (%2 instruments)").arg(QFileInfo(path).fileName()).arg(n) : QString()));
+        }, Qt::QueuedConnection);
+    });
+}
+
+void MainWindow::startSynth()
+{
+    m_useSynth = false;
+    m_audio->stop();
+    m_synth->allNotesOff();
+    if (!m_synthOn->isChecked()) { m_synthStatus->setText("synth off (notes go to the MIDI output only)"); return; }
+    if (m_sfPath->text().trimmed().isEmpty()) { m_synthStatus->setText("synth: choose a SoundFont (.sf2/.sf3)"); return; }
+    loadSoundFont(m_sfPath->text().trimmed());          // in the background (if not loaded yet)
+    if (m_synthStatus->text().startsWith("synth off")) m_synthStatus->setText("synth: starting audio...");
+    QPointer<QLabel> label = m_synthStatus;
+    m_audio->start(m_audioBuf->value(), [this, label](bool ok, QString msg) {
+        QMetaObject::invokeMethod(this, [this, label, ok, msg] {        // back to the GUI thread
+            if (ok) { m_useSynth = true; m_audioInfo = msg; }
+            if (label && !label->text().contains("loading")) label->setText(ok ? "synth playing: " + msg : "synth: " + msg);
+            log(ok ? "Synth on: " + msg : "Synth: " + msg);
+        }, Qt::QueuedConnection);
+    });
 }
 
 // ------------------------------------------------------------------------------------------- WAV
@@ -869,7 +988,7 @@ int main(int argc, char **argv)
     QApplication::setApplicationName("PHP-musica");
     QCommandLineParser cl;
     cl.addHelpOption();
-    for (const char *o : {"server", "user", "password", "join", "create", "device", "program", "buffer", "play", "seconds", "report", "screenshot"})
+    for (const char *o : {"server", "user", "password", "join", "create", "device", "program", "buffer", "play", "seconds", "report", "screenshot", "soundfont"})
         cl.addOption(QCommandLineOption(o, QString("test mode: ") + o, "value"));
     cl.process(app);
     TestOptions t;
@@ -877,7 +996,7 @@ int main(int argc, char **argv)
         t.enabled = true;
         t.server = cl.value("server"); t.user = cl.value("user"); t.password = cl.value("password");
         t.join = cl.value("join"); t.create = cl.value("create"); t.device = cl.value("device");
-        t.report = cl.value("report"); t.screenshot = cl.value("screenshot");
+        t.report = cl.value("report"); t.screenshot = cl.value("screenshot"); t.soundfont = cl.value("soundfont");
         if (cl.isSet("program")) t.program = cl.value("program").toInt();
         if (cl.isSet("buffer")) t.buffer = cl.value("buffer").toInt();
         if (cl.isSet("play")) t.play = cl.value("play").toInt();

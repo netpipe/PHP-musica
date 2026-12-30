@@ -1,0 +1,9 @@
+Changes made to FluidLite for PHP-musica (FluidLite is LGPL-2.1, see LICENSE; these changes are under the same license)
+
+1. fluid_defsfont.c, fluid_defsfloader_load(): freed the fluid_sfont_t struct (and the defsfont on the out-of-memory
+   path) when loading a SoundFont fails. Before, every failed load leaked memory (found with LeakSanitizer).
+2. stb_vorbis_impl.c (new, 2 lines): compiles stb/stb_vorbis.c on its own. qmake does not compile a .c file that
+   another source #includes, so with .sf3 support turned on the link failed.
+3. Built with SF3_SUPPORT=2 (in musica.pro) so compressed .sf3 SoundFonts load (stb_vorbis decoder). The copy in
+   MIDITools had SF3 support off.
+Not used from the original folder: alsademo.c, fluidsynth.c, fluid_dsp_simple.c (demo programs / unused variant).
