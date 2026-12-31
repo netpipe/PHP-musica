@@ -171,7 +171,7 @@ static QString instrumentName(int p)
 struct TestOptions {
     bool enabled = false;
     QString server, user, password, join, create, device, report, screenshot, soundfont;
-    int program = 0, buffer = 40, play = 0, seconds = 10, drop = -1, tolerance = -1, autobuffer = -1;
+    int program = 0, buffer = 40, play = 0, seconds = 10, drop = -1, tolerance = -1, autobuffer = -1, playthrough = -1, usesf = -1, testsound = 0;
 };
 
 // ------------------------------------------------------------------------------------------- window
@@ -233,9 +233,13 @@ private:
     QLabel *m_roomLabel, *m_status, *m_clockLabel;
     QSpinBox *m_buffer, *m_channelSpin, *m_noteSpin, *m_velSpin;
     QCheckBox *m_hearMe, *m_ownChannels, *m_synthOn, *m_dropLate, *m_autoBuf;
+    QComboBox *m_playThrough;                            // built-in synth / MIDI output / both
+    std::atomic<bool> m_routeMidi{true};
     QSpinBox *m_lateTol;
     void autoBuffer();
     QLineEdit *m_sfPath;
+    QCheckBox *m_useSf;                                  // unticked: the simple built-in tones instead of the SoundFont
+    void applySoundSource();
     QSlider *m_volume;
     QSpinBox *m_audioBuf;
     QLabel *m_synthStatus;
@@ -256,6 +260,7 @@ private:
     int m_pollGen = 0;
     QPointer<QNetworkReply> m_pollReply;
     double m_offset = 0, m_rtt = 0, m_bestRtt = 1e9, m_bestOffset = 0;
+    bool m_clockSynced = false;                          // until the first sync, note times cannot be trusted
 
     QJsonArray m_outbox;
     bool m_sending = false;
@@ -267,7 +272,7 @@ private:
     FluidSynthDevice *m_synth = nullptr;
     SynthOutput *m_audio = nullptr;
     std::atomic<bool> m_useSynth{false};
-    std::atomic<int> m_synthMsgs{0};
+    std::atomic<int> m_synthMsgs{0}, m_midiOutMsgs{0};
     std::map<int, PlayerStats> m_stats;
     unsigned m_usedChannels = 0;
 
@@ -314,9 +319,17 @@ MainWindow::MainWindow(const TestOptions &t, QWidget *parent)
     m_hearMe = new QCheckBox("hear myself (my playing to my output / synth)");
     m_ownChannels = new QCheckBox("own channel + instrument per player"); m_ownChannels->setChecked(true);
     m_synthOn = new QCheckBox("built-in synth (FluidLite)"); m_synthOn->setChecked(m_settings.value("synth", true).toBool());
+    m_synthOn->hide();                                   // driven by "play through" below
+    // one choice instead of two switches: with a MIDI output picked AND the synth on, every note sounded twice
+    m_playThrough = new QComboBox;
+    m_playThrough->addItem("built-in synth (speakers)", 0);
+    m_playThrough->addItem("MIDI output only", 1);
+    m_playThrough->addItem("both", 2);
+    m_playThrough->setToolTip("where the notes are played: the app's own synth, the MIDI output picked in \"out\", or both");
+    m_playThrough->setCurrentIndex(m_settings.value("playthrough", m_settings.value("synth", true).toBool() ? 0 : 1).toInt());
     m_sfPath = new QLineEdit(m_settings.value("soundfont").toString()); m_sfPath->setPlaceholderText("SoundFont .sf2 / .sf3");
     QPushButton *sfBrowse = new QPushButton("...");
-    m_volume = new QSlider(Qt::Horizontal); m_volume->setRange(0, 100); m_volume->setValue(m_settings.value("volume", 60).toInt()); m_volume->setMaximumWidth(120);
+    m_volume = new QSlider(Qt::Horizontal); m_volume->setRange(0, 100); m_volume->setValue(m_settings.value("volume", 60).toInt()); m_volume->setMinimumWidth(140); m_volume->setMaximumWidth(220);
     m_audioBuf = new QSpinBox; m_audioBuf->setRange(5, 200); m_audioBuf->setSuffix(" ms"); m_audioBuf->setValue(m_settings.value("audiobuffer", 20).toInt());
     m_synthStatus = new QLabel("synth off");
     m_buffer = new QSpinBox; m_buffer->setRange(0, 1000); m_buffer->setSuffix(" ms"); m_buffer->setValue(m_settings.value("buffer", 40).toInt());
@@ -368,9 +381,21 @@ MainWindow::MainWindow(const TestOptions &t, QWidget *parent)
     f->addRow("Playback", br);
     QHBoxLayout *br2 = new QHBoxLayout; br2->addWidget(m_ownChannels); br2->addWidget(m_hearMe); br2->addStretch(1);
     f->addRow("", br2);
-    QHBoxLayout *sr = new QHBoxLayout; sr->addWidget(m_synthOn); sr->addWidget(m_sfPath, 1); sr->addWidget(sfBrowse);
-    sr->addWidget(new QLabel("volume")); sr->addWidget(m_volume); sr->addWidget(new QLabel("audio buffer")); sr->addWidget(m_audioBuf);
+    QHBoxLayout *sr = new QHBoxLayout; sr->addWidget(new QLabel("play through")); sr->addWidget(m_playThrough);
+    m_useSf = new QCheckBox("SoundFont"); m_useSf->setChecked(m_settings.value("usesoundfont", true).toBool());
+    m_useSf->setToolTip("ticked: instruments from the SoundFont file; unticked: the simple built-in tones");
+    sr->addWidget(m_useSf); sr->addWidget(m_sfPath, 1); sr->addWidget(sfBrowse);
     f->addRow("Synth", sr);
+    QHBoxLayout *sr2 = new QHBoxLayout;                  // own row: the slider and path field need the width
+    sr2->addWidget(new QLabel("volume")); sr2->addWidget(m_volume); sr2->addWidget(new QLabel("audio buffer")); sr2->addWidget(m_audioBuf);
+    // plays straight through this app's synth - no network, no other players: if this beep comes late too,
+    // the delay is the sound output (audio buffer), not the connection
+    QPushButton *testSound = new QPushButton("test sound");
+    testSound->setObjectName("testSound");
+    testSound->setToolTip("plays an A (440 Hz) for half a second through the built-in synth, nothing else involved");
+    sr2->addWidget(testSound);
+    sr2->addStretch(1);
+    f->addRow("", sr2);
     f->addRow("", m_synthStatus);
     QHBoxLayout *tr = new QHBoxLayout; tr->addWidget(new QLabel("channel")); tr->addWidget(m_channelSpin); tr->addWidget(new QLabel("note"));
     tr->addWidget(m_noteSpin); tr->addWidget(new QLabel("velocity")); tr->addWidget(m_velSpin); tr->addWidget(noteOn); tr->addWidget(noteOff);
@@ -414,10 +439,28 @@ MainWindow::MainWindow(const TestOptions &t, QWidget *parent)
     connect(ab, &QTimer::timeout, this, [this] { autoBuffer(); });
     ab->start(1000);
     connect(m_synthOn, &QCheckBox::toggled, this, [this](bool on) { m_settings.setValue("synth", on); startSynth(); });
+    connect(m_playThrough, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int i) {
+        m_settings.setValue("playthrough", i);
+        m_routeMidi = (i != 0);
+        allNotesOff();                                   // nothing left hanging on the side that was switched off
+        m_synthOn->setChecked(i != 1);
+    });
+    m_routeMidi = (m_playThrough->currentIndex() != 0);
+    m_synthOn->setChecked(m_playThrough->currentIndex() != 1);
     connect(sfBrowse, &QPushButton::clicked, this, [this] {
         QString p = QFileDialog::getOpenFileName(this, "Choose a SoundFont", QFileInfo(m_sfPath->text()).absolutePath(), "SoundFonts (*.sf2 *.sf3)");
-        if (!p.isEmpty()) { m_sfPath->setText(p); loadSoundFont(p); } });
-    connect(m_sfPath, &QLineEdit::editingFinished, this, [this] { loadSoundFont(m_sfPath->text().trimmed()); });
+        if (!p.isEmpty()) { m_sfPath->setText(p); if (!m_useSf->isChecked()) m_useSf->setChecked(true); else applySoundSource(); } });
+    connect(m_sfPath, &QLineEdit::editingFinished, this, [this] { applySoundSource(); });
+    connect(testSound, &QPushButton::clicked, this, [this] {
+        if (!m_useSynth) { log("Test sound: the built-in synth is not playing (" + m_synthStatus->text() + ")"); return; }
+        unsigned char on[3] = {0x9F, 69, 110}, off[3] = {0x8F, 69, 0};   // channel 16, which players never get
+        m_synth->midi(on, 3); m_synthMsgs++;
+        QTimer::singleShot(500, this, [this, off] { m_synth->midi(off, 3); });
+        log(QString("Test sound: A 440 Hz (%1). If it starts late, the delay is the sound output - try a smaller audio buffer.")
+                .arg(m_synth->usingSimpleTones() ? "simple tone" : "SoundFont"));
+    });
+    connect(m_useSf, &QCheckBox::toggled, this, [this](bool on) { m_settings.setValue("usesoundfont", on); m_sfPath->setEnabled(on); applySoundSource(); });
+    m_sfPath->setEnabled(m_useSf->isChecked());
     connect(m_volume, &QSlider::valueChanged, this, [this](int v) { m_settings.setValue("volume", v); m_synth->setGain(v / 100.0f); });
     connect(m_audioBuf, &QSpinBox::editingFinished, this, [this] { m_settings.setValue("audiobuffer", m_audioBuf->value()); startSynth(); });
     connect(noteOn, &QPushButton::clicked, this, [this] {
@@ -459,15 +502,19 @@ MainWindow::MainWindow(const TestOptions &t, QWidget *parent)
         if (m_test.drop >= 0) m_dropLate->setChecked(m_test.drop != 0);
         if (m_test.tolerance >= 0) m_lateTol->setValue(m_test.tolerance);
         if (m_test.autobuffer >= 0) m_autoBuf->setChecked(m_test.autobuffer != 0);
+        if (m_test.playthrough >= 0) m_playThrough->setCurrentIndex(m_test.playthrough);
+        if (m_test.usesf >= 0) m_useSf->setChecked(m_test.usesf != 0);
+        if (m_test.testsound) QTimer::singleShot(4000, this, [this] {
+            if (QPushButton *b = findChild<QPushButton *>("testSound")) b->click(); });
         m_program->setCurrentIndex(std::max(0, m_program->findData(m_test.program)));
-        if (!m_test.soundfont.isEmpty()) { m_sfPath->setText(m_test.soundfont); m_synthOn->setChecked(true); }
+        if (!m_test.soundfont.isEmpty()) { m_sfPath->setText(m_test.soundfont); m_playThrough->setCurrentIndex(0); }
         m_token.clear();
         if (!m_test.report.isEmpty()) { m_reportFile.setFileName(m_test.report); m_reportFile.open(QIODevice::WriteOnly | QIODevice::Truncate); }
         QTimer::singleShot(0, this, [this] { runTestStep(); });
         QTimer::singleShot(m_test.seconds * 1000, this, [this] {
             refreshPlayers();
             if (!m_test.screenshot.isEmpty()) grab().save(m_test.screenshot);
-            report(QJsonObject{{"type", "done"}, {"offset", m_offset}, {"rtt", m_rtt}, {"synth_msgs", m_synthMsgs.load()}, {"buffer", m_buffer->value()},
+            report(QJsonObject{{"type", "done"}, {"offset", m_offset}, {"rtt", m_rtt}, {"synth_msgs", m_synthMsgs.load()}, {"midi_out_msgs", m_midiOutMsgs.load()}, {"simple_tones", m_synth->usingSimpleTones()}, {"buffer", m_buffer->value()},
                                {"synth_frames", (double)m_synth->framesRendered()}, {"synth_on", m_useSynth.load()}});
             qApp->quit(); });
     }
@@ -634,7 +681,12 @@ void MainWindow::syncClock(int samplesLeft)
 {
     if (samplesLeft == 5) m_bestRtt = 1e9;
     double t0 = steadyMs();
-    QNetworkReply *r = api("time");
+    // own connection + 3 s limit: a reused connection can sit behind another client's 20 s wait on servers that
+    // handle one connection per worker (PHP's built-in server), which stalled the first clock sync for good
+    QNetworkRequest req(urlFor("time"));
+    req.setRawHeader("Connection", "close");
+    QNetworkReply *r = m_net->get(req);
+    QTimer::singleShot(3000, r, [r] { r->abort(); });   // a lost sample just moves on to the next one
     connect(r, &QNetworkReply::finished, this, [this, r, t0, samplesLeft] {
         r->deleteLater();
         double t1 = steadyMs();
@@ -644,7 +696,8 @@ void MainWindow::syncClock(int samplesLeft)
         }
         if (samplesLeft > 1) { syncClock(samplesLeft - 1); return; }
         if (m_bestRtt < 1e9) {
-            m_offset = m_bestOffset; m_rtt = m_bestRtt;
+            if (!m_clockSynced) log(QString("Clock synced with the server (ping %1 ms)").arg(m_bestRtt, 0, 'f', 0));
+            m_offset = m_bestOffset; m_rtt = m_bestRtt; m_clockSynced = true;
             m_clockLabel->setText(QString("your ping to the server: %1 ms").arg(m_rtt, 0, 'f', 0));
         }
     });
@@ -722,6 +775,9 @@ void MainWindow::handleEvents(const QJsonArray &events, double arrival)
         p.delays.push_back(delay); if (p.delays.size() > 60) p.delays.pop_front();
         p.notes++; p.lastNote = arrival;
         double due = t - m_offset + buffer;                 // when to play it, on our clock
+        // before the first clock sync (notes right after logging in) the time stamps can't be mapped to our clock:
+        // that scheduled them hours ahead and they never played. Play at arrival + buffer until synced.
+        if (!m_clockSynced || due > arrival + buffer + 5000) due = arrival + buffer;
         bool late = due < arrival;
         // Late notes: playing them now turns a network hiccup into a burst of fast notes that cut each other
         // off. A note-on later than the tolerance is skipped (and later its note-off); a note-off whose
@@ -885,21 +941,30 @@ void MainWindow::openInput()
 void MainWindow::openOutput()
 {
     allNotesOff();
-    std::lock_guard<std::mutex> l(m_outMu);
-    m_midiOut.close();
     int idx = m_out->currentData().toInt();
-    if (idx < 0) return;
-    std::string err;
-    bool ok = m_midiOut.open(idx, &err);
-    log(ok ? "MIDI output: " + m_out->currentText() : "MIDI output failed: " + QString::fromStdString(err));
-    m_usedChannels = 0;
-    for (auto &s : m_stats) s.second.channel = -1, s.second.notes = 0;   // instruments are sent again
+    bool ok = false;
+    {
+        std::lock_guard<std::mutex> l(m_outMu);
+        m_midiOut.close();
+        if (idx < 0) return;
+        std::string err;
+        ok = m_midiOut.open(idx, &err);
+        log(ok ? "MIDI output: " + m_out->currentText() : "MIDI output failed: " + QString::fromStdString(err));
+        m_usedChannels = 0;
+        for (auto &s : m_stats) s.second.channel = -1, s.second.notes = 0;   // instruments are sent again
+    }
+    // picking an output while set to the built-in synth only: play through the output instead
+    // (outside the lock: the switch silences the synth through allNotesOff(), which takes the same lock)
+    if (ok && m_playThrough->currentIndex() == 0) {
+        m_playThrough->setCurrentIndex(1);
+        log("Now playing through the MIDI output only (change it in \"play through\": built-in synth / MIDI output / both)");
+    }
 }
 
 // runs on the timing thread at the planned moment
 void MainWindow::output(const TimedMsg &m, double late)
 {
-    { std::lock_guard<std::mutex> l(m_outMu); m_midiOut.send(m.b, m.len); }
+    if (m_routeMidi) { std::lock_guard<std::mutex> l(m_outMu); m_midiOut.send(m.b, m.len); m_midiOutMsgs++; }
     if (m_useSynth) { m_synth->midi(m.b, m.len); m_synthMsgs++; }
     if (m_test.enabled)
         report(QJsonObject{{"type", "played"}, {"status", m.b[0]}, {"data1", m.b[1]}, {"due", m.due + m_offset}, {"jitter", late}});
@@ -933,9 +998,24 @@ QString MainWindow::findSoundFont() const
     return QString();
 }
 
+// SoundFont ticked + a file: load it; unticked or no file: the simple built-in tones
+void MainWindow::applySoundSource()
+{
+    loadSoundFont(m_useSf->isChecked() ? m_sfPath->text().trimmed() : QString());
+}
+
 void MainWindow::loadSoundFont(const QString &path)
 {
-    if (path.isEmpty() || path == m_synth->soundFont()) return;
+    if (path.isEmpty()) {                               // field cleared: simple built-in tones instead
+        if (m_synth->soundFont().isEmpty()) return;
+        m_synth->unloadSoundFont();
+        if (m_sfPath->text().trimmed().isEmpty()) m_settings.remove("soundfont");
+        log("No SoundFont: playing simple built-in tones");
+        m_synthStatus->setText((m_useSynth ? "synth playing: " + m_audioInfo : QString("synth: ready"))
+                               + "  |  no SoundFont: simple built-in tones - choose a .sf2/.sf3 for real instruments");
+        return;
+    }
+    if (path == m_synth->soundFont()) return;
     m_synthStatus->setText("synth: loading " + QFileInfo(path).fileName() + " ...");
     // a big SoundFont takes seconds to load: done in the background, playing continues meanwhile
     m_synth->loadSoundFontAsync(path, [this, path](bool ok, QString err, int n) {
@@ -958,9 +1038,9 @@ void MainWindow::startSynth()
     m_useSynth = false;
     m_audio->stop();
     m_synth->allNotesOff();
-    if (!m_synthOn->isChecked()) { m_synthStatus->setText("synth off (notes go to the MIDI output only)"); return; }
+    if (!m_synthOn->isChecked()) { m_synthStatus->setText("built-in synth off: notes go to the MIDI output only"); return; }
     // no SoundFont: the synth plays simple built-in tones, so there is always sound
-    if (!m_sfPath->text().trimmed().isEmpty()) loadSoundFont(m_sfPath->text().trimmed());   // in the background
+    applySoundSource();                                  // SoundFont in the background, or the simple tones
     if (m_synthStatus->text().startsWith("synth off")) m_synthStatus->setText("synth: starting audio...");
     QPointer<QLabel> label = m_synthStatus;
     m_audio->start(m_audioBuf->value(), [this, label](bool ok, QString msg) {
@@ -1063,7 +1143,7 @@ int main(int argc, char **argv)
     QApplication::setApplicationName("PHP-musica");
     QCommandLineParser cl;
     cl.addHelpOption();
-    for (const char *o : {"server", "user", "password", "join", "create", "device", "program", "buffer", "play", "seconds", "report", "screenshot", "soundfont", "drop", "tolerance", "autobuffer"})
+    for (const char *o : {"server", "user", "password", "join", "create", "device", "program", "buffer", "play", "seconds", "report", "screenshot", "soundfont", "drop", "tolerance", "autobuffer", "playthrough", "usesf", "testsound"})
         cl.addOption(QCommandLineOption(o, QString("test mode: ") + o, "value"));
     cl.process(app);
     TestOptions t;
@@ -1079,6 +1159,9 @@ int main(int argc, char **argv)
         if (cl.isSet("drop")) t.drop = cl.value("drop").toInt();
         if (cl.isSet("tolerance")) t.tolerance = cl.value("tolerance").toInt();
         if (cl.isSet("autobuffer")) t.autobuffer = cl.value("autobuffer").toInt();
+        if (cl.isSet("playthrough")) t.playthrough = cl.value("playthrough").toInt();
+        if (cl.isSet("usesf")) t.usesf = cl.value("usesf").toInt();
+        if (cl.isSet("testsound")) t.testsound = cl.value("testsound").toInt();
     }
     MainWindow w(t);
     w.show();

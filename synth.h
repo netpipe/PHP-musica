@@ -96,6 +96,14 @@ public:
             if (done) done(ok, err, programsInSoundFont());
         });
     }
+    // back to the simple built-in tones (the SoundFont field was cleared)
+    void unloadSoundFont()
+    {
+        // wait for a background load first (it takes m_loadMu itself: joining while holding it would deadlock)
+        if (m_loader.joinable() && m_loader.get_id() != std::this_thread::get_id()) m_loader.join();
+        std::lock_guard<std::mutex> one(m_loadMu);
+        swapIn(build(sampleRate(), QString(), m_gain, nullptr));
+    }
     QString soundFont() const { std::lock_guard<std::mutex> l(m_mu); return m_e->path; }
     int programsInSoundFont() const { std::lock_guard<std::mutex> l(m_mu); return m_e->programs; }
     int mappedProgram(int p) const { std::lock_guard<std::mutex> l(m_mu); return m_e->programFor(p); }
