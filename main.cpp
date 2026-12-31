@@ -54,6 +54,7 @@
 #include <QCoreApplication>
 
 #include <algorithm>
+#include <cmath>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -147,8 +148,10 @@ public:
 struct PlayerStats {
     QString username, device;
     int program = 0, channel = -1;
-    std::deque<double> delays;
-    int late = 0, notes = 0;
+    std::deque<double> delays;                       // last 60 measured delays (ms)
+    int late = 0, notes = 0, dropped = 0;
+    bool droppedOn[16][128] = {};                    // note-on skipped for lateness: skip its note-off too
+    double lastNote = 0;                             // steadyMs of the last note (auto buffer: active players only)
 };
 
 static const QList<QPair<int, QString>> &instruments()
@@ -168,7 +171,7 @@ static QString instrumentName(int p)
 struct TestOptions {
     bool enabled = false;
     QString server, user, password, join, create, device, report, screenshot, soundfont;
-    int program = 0, buffer = 40, play = 0, seconds = 10;
+    int program = 0, buffer = 40, play = 0, seconds = 10, drop = -1, tolerance = -1, autobuffer = -1;
 };
 
 // ------------------------------------------------------------------------------------------- window
@@ -229,7 +232,9 @@ private:
     QComboBox *m_rooms, *m_program, *m_in, *m_out;
     QLabel *m_roomLabel, *m_status, *m_clockLabel;
     QSpinBox *m_buffer, *m_channelSpin, *m_noteSpin, *m_velSpin;
-    QCheckBox *m_hearMe, *m_ownChannels, *m_synthOn;
+    QCheckBox *m_hearMe, *m_ownChannels, *m_synthOn, *m_dropLate, *m_autoBuf;
+    QSpinBox *m_lateTol;
+    void autoBuffer();
     QLineEdit *m_sfPath;
     QSlider *m_volume;
     QSpinBox *m_audioBuf;
@@ -314,7 +319,14 @@ MainWindow::MainWindow(const TestOptions &t, QWidget *parent)
     m_volume = new QSlider(Qt::Horizontal); m_volume->setRange(0, 100); m_volume->setValue(m_settings.value("volume", 60).toInt()); m_volume->setMaximumWidth(120);
     m_audioBuf = new QSpinBox; m_audioBuf->setRange(5, 200); m_audioBuf->setSuffix(" ms"); m_audioBuf->setValue(m_settings.value("audiobuffer", 20).toInt());
     m_synthStatus = new QLabel("synth off");
-    m_buffer = new QSpinBox; m_buffer->setRange(0, 500); m_buffer->setSuffix(" ms"); m_buffer->setValue(m_settings.value("buffer", 40).toInt());
+    m_buffer = new QSpinBox; m_buffer->setRange(0, 1000); m_buffer->setSuffix(" ms"); m_buffer->setValue(m_settings.value("buffer", 40).toInt());
+    m_dropLate = new QCheckBox("drop notes later than"); m_dropLate->setChecked(m_settings.value("droplate", true).toBool());
+    m_dropLate->setToolTip("A note that arrives after its play time (+ this tolerance) is skipped instead of played late,\n"
+                           "so a network hiccup does not come out as a burst of fast notes. Its note-off is skipped too.");
+    m_lateTol = new QSpinBox; m_lateTol->setRange(0, 500); m_lateTol->setSuffix(" ms"); m_lateTol->setValue(m_settings.value("latetol", 30).toInt());
+    m_autoBuf = new QCheckBox("auto buffer"); m_autoBuf->setChecked(m_settings.value("autobuffer", false).toBool());
+    m_autoBuf->setToolTip("Sets the buffer just above the real delay of the other players (90% of their notes in time),\n"
+                          "e.g. ~400 ms on Starlink: everything plays in rhythm, just later.");
 
     m_channelSpin = new QSpinBox; m_channelSpin->setRange(1, 16);
     m_noteSpin = new QSpinBox; m_noteSpin->setRange(0, 127); m_noteSpin->setValue(60);
@@ -326,7 +338,7 @@ MainWindow::MainWindow(const TestOptions &t, QWidget *parent)
 
     m_clockLabel = new QLabel;
     m_players = new QTableWidget(0, 5);
-    m_players->setHorizontalHeaderLabels({"player", "device", "instrument", "delay to you", "late"});
+    m_players->setHorizontalHeaderLabels({"player", "device", "instrument", "delay to you", "late / dropped"});
     m_players->horizontalHeader()->setStretchLastSection(true);
     m_players->setEditTriggers(QAbstractItemView::NoEditTriggers);
     m_players->setMaximumHeight(150);
@@ -351,9 +363,11 @@ MainWindow::MainWindow(const TestOptions &t, QWidget *parent)
     QHBoxLayout *mr = new QHBoxLayout; mr->addWidget(new QLabel("in")); mr->addWidget(m_in); mr->addWidget(new QLabel("out"));
     mr->addWidget(m_out); mr->addWidget(refreshBtn); mr->addStretch(1);
     f->addRow("MIDI", mr);
-    QHBoxLayout *br = new QHBoxLayout; br->addWidget(new QLabel("buffer")); br->addWidget(m_buffer); br->addWidget(m_ownChannels);
-    br->addWidget(m_hearMe); br->addStretch(1);
+    QHBoxLayout *br = new QHBoxLayout; br->addWidget(new QLabel("buffer")); br->addWidget(m_buffer); br->addWidget(m_autoBuf);
+    br->addWidget(m_dropLate); br->addWidget(m_lateTol); br->addStretch(1);
     f->addRow("Playback", br);
+    QHBoxLayout *br2 = new QHBoxLayout; br2->addWidget(m_ownChannels); br2->addWidget(m_hearMe); br2->addStretch(1);
+    f->addRow("", br2);
     QHBoxLayout *sr = new QHBoxLayout; sr->addWidget(m_synthOn); sr->addWidget(m_sfPath, 1); sr->addWidget(sfBrowse);
     sr->addWidget(new QLabel("volume")); sr->addWidget(m_volume); sr->addWidget(new QLabel("audio buffer")); sr->addWidget(m_audioBuf);
     f->addRow("Synth", sr);
@@ -392,6 +406,13 @@ MainWindow::MainWindow(const TestOptions &t, QWidget *parent)
         connectDevice();                       // tells the server (players list) about the new instrument
     });
     connect(m_buffer, QOverload<int>::of(&QSpinBox::valueChanged), this, [this](int v) { m_settings.setValue("buffer", v); });
+    connect(m_dropLate, &QCheckBox::toggled, this, [this](bool on) { m_settings.setValue("droplate", on); });
+    connect(m_lateTol, QOverload<int>::of(&QSpinBox::valueChanged), this, [this](int v) { m_settings.setValue("latetol", v); });
+    connect(m_autoBuf, &QCheckBox::toggled, this, [this](bool on) { m_settings.setValue("autobuffer", on); m_buffer->setEnabled(!on); });
+    m_buffer->setEnabled(!m_autoBuf->isChecked());
+    QTimer *ab = new QTimer(this);
+    connect(ab, &QTimer::timeout, this, [this] { autoBuffer(); });
+    ab->start(1000);
     connect(m_synthOn, &QCheckBox::toggled, this, [this](bool on) { m_settings.setValue("synth", on); startSynth(); });
     connect(sfBrowse, &QPushButton::clicked, this, [this] {
         QString p = QFileDialog::getOpenFileName(this, "Choose a SoundFont", QFileInfo(m_sfPath->text()).absolutePath(), "SoundFonts (*.sf2 *.sf3)");
@@ -435,6 +456,9 @@ MainWindow::MainWindow(const TestOptions &t, QWidget *parent)
     if (m_test.enabled) {
         m_server->setText(m_test.server); m_user->setText(m_test.user); m_pass->setText(m_test.password);
         m_device->setText(m_test.device); m_buffer->setValue(m_test.buffer);
+        if (m_test.drop >= 0) m_dropLate->setChecked(m_test.drop != 0);
+        if (m_test.tolerance >= 0) m_lateTol->setValue(m_test.tolerance);
+        if (m_test.autobuffer >= 0) m_autoBuf->setChecked(m_test.autobuffer != 0);
         m_program->setCurrentIndex(std::max(0, m_program->findData(m_test.program)));
         if (!m_test.soundfont.isEmpty()) { m_sfPath->setText(m_test.soundfont); m_synthOn->setChecked(true); }
         m_token.clear();
@@ -443,7 +467,7 @@ MainWindow::MainWindow(const TestOptions &t, QWidget *parent)
         QTimer::singleShot(m_test.seconds * 1000, this, [this] {
             refreshPlayers();
             if (!m_test.screenshot.isEmpty()) grab().save(m_test.screenshot);
-            report(QJsonObject{{"type", "done"}, {"offset", m_offset}, {"rtt", m_rtt}, {"synth_msgs", m_synthMsgs.load()},
+            report(QJsonObject{{"type", "done"}, {"offset", m_offset}, {"rtt", m_rtt}, {"synth_msgs", m_synthMsgs.load()}, {"buffer", m_buffer->value()},
                                {"synth_frames", (double)m_synth->framesRendered()}, {"synth_on", m_useSynth.load()}});
             qApp->quit(); });
     }
@@ -695,10 +719,34 @@ void MainWindow::handleEvents(const QJsonArray &events, double arrival)
         if (!len) continue;
         double t = e["t"].toDouble();
         double delay = (arrival + m_offset) - t;            // played there -> arrived here (server clock)
-        p.delays.push_back(delay); if (p.delays.size() > 30) p.delays.pop_front();
-        p.notes++;
+        p.delays.push_back(delay); if (p.delays.size() > 60) p.delays.pop_front();
+        p.notes++; p.lastNote = arrival;
         double due = t - m_offset + buffer;                 // when to play it, on our clock
         bool late = due < arrival;
+        // Late notes: playing them now turns a network hiccup into a burst of fast notes that cut each other
+        // off. A note-on later than the tolerance is skipped (and later its note-off); a note-off whose
+        // note-on DID play always goes out (no hanging notes); controllers, pedal, instrument always apply.
+        const int hi = m[0] & 0xF0, sch = m[0] & 0x0F, key = m[1] & 0x7F;
+        const bool isOn = hi == 0x90 && m[2] > 0, isOff = hi == 0x80 || (hi == 0x90 && m[2] == 0);
+        const bool tooLate = m_dropLate->isChecked() && arrival - due > m_lateTol->value();
+        bool drop = false;
+        if (isOn) {
+            p.droppedOn[sch][key] = tooLate;
+            drop = tooLate;
+        } else if (isOff || hi == 0xA0) {
+            drop = p.droppedOn[sch][key];                   // its note-on never sounded
+            if (isOff) p.droppedOn[sch][key] = false;
+        }
+        if (drop) {
+            if (isOn) p.dropped++;
+            if (m_test.enabled)
+                report(QJsonObject{{"type", "dropped"}, {"status", m[0]}, {"data1", m[1]}, {"late_by", arrival - due}});
+            if (isOn) {
+                if (m_events->count() > 400) delete m_events->takeItem(m_events->count() - 1);
+                m_events->insertItem(0, QString("%1  note %2 DROPPED (%3 ms late)").arg(who).arg(key).arg(arrival - due, 0, 'f', 0));
+            }
+            continue;
+        }
         if (late) { p.late++; due = arrival; }
 
         int program = e["program"].toInt();
@@ -725,6 +773,26 @@ void MainWindow::handleEvents(const QJsonArray &events, double arrival)
     }
 }
 
+// auto buffer: just above the delay 90% of the active players' notes arrive within (+20 ms margin);
+// goes up at once, comes down slowly so the timing does not jump around
+void MainWindow::autoBuffer()
+{
+    if (!m_autoBuf->isChecked()) return;
+    double now = steadyMs(), need = -1;
+    for (auto &s : m_stats) {
+        PlayerStats &p = s.second;
+        if (now - p.lastNote > 20000 || p.delays.size() < 5) continue;
+        std::vector<double> d(p.delays.begin(), p.delays.end());
+        std::sort(d.begin(), d.end());
+        need = std::max(need, d[(size_t)(d.size() * 0.9)]);
+    }
+    if (need < 0) return;
+    int target = std::min(1000, std::max(0, (int)(std::ceil((need + 20) / 10.0) * 10)));
+    int cur = m_buffer->value();
+    if (target > cur) m_buffer->setValue(target);
+    else if (target < cur - 30) m_buffer->setValue(cur - 10);
+}
+
 static double medianOf(std::deque<double> d)
 {
     if (d.empty()) return -1;
@@ -747,7 +815,7 @@ void MainWindow::refreshPlayers()
             double med = it != m_stats.end() ? medianOf(it->second.delays) : -1;
             QStringList cells = { o["username"].toString(), o["name"].toString() + (me ? " (you)" : ""), instrumentName(o["program"].toInt()),
                                   me ? "-" : med < 0 ? "no notes yet" : QString("%1 ms").arg(med, 0, 'f', 0),
-                                  me || it == m_stats.end() ? "" : QString::number(it->second.late) };
+                                  me || it == m_stats.end() ? "" : QString("%1 / %2").arg(it->second.late).arg(it->second.dropped) };
             for (int c = 0; c < 5; c++) {
                 QTableWidgetItem *item = new QTableWidgetItem(cells[c]);
                 if (c == 3 && med >= 0 && !me) item->setForeground(med < 60 ? QColor(0, 140, 0) : med < 120 ? QColor(180, 120, 0) : QColor(200, 0, 0));
@@ -988,7 +1056,7 @@ int main(int argc, char **argv)
     QApplication::setApplicationName("PHP-musica");
     QCommandLineParser cl;
     cl.addHelpOption();
-    for (const char *o : {"server", "user", "password", "join", "create", "device", "program", "buffer", "play", "seconds", "report", "screenshot", "soundfont"})
+    for (const char *o : {"server", "user", "password", "join", "create", "device", "program", "buffer", "play", "seconds", "report", "screenshot", "soundfont", "drop", "tolerance", "autobuffer"})
         cl.addOption(QCommandLineOption(o, QString("test mode: ") + o, "value"));
     cl.process(app);
     TestOptions t;
@@ -1001,6 +1069,9 @@ int main(int argc, char **argv)
         if (cl.isSet("buffer")) t.buffer = cl.value("buffer").toInt();
         if (cl.isSet("play")) t.play = cl.value("play").toInt();
         if (cl.isSet("seconds")) t.seconds = cl.value("seconds").toInt();
+        if (cl.isSet("drop")) t.drop = cl.value("drop").toInt();
+        if (cl.isSet("tolerance")) t.tolerance = cl.value("tolerance").toInt();
+        if (cl.isSet("autobuffer")) t.autobuffer = cl.value("autobuffer").toInt();
     }
     MainWindow w(t);
     w.show();

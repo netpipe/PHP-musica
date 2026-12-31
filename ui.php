@@ -85,18 +85,21 @@ header("Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-i
     <div class="row">
       <label><input type="checkbox" id="speakers" checked> play others through my speakers</label>
       <label><input type="checkbox" id="hearMe" checked> hear myself</label>
-      <label>buffer <input type="range" id="buffer" min="0" max="300" step="5" value="40" style="vertical-align:middle"></label>
+      <label>buffer <input type="range" id="buffer" min="0" max="1000" step="5" value="40" style="vertical-align:middle"></label>
       <span id="bufferVal" class="small"></span>
+      <label title="sets the buffer just above the real delay of the other players (90% of their notes in time)"><input type="checkbox" id="autoBuf"> auto buffer</label>
+      <label title="a note arriving after its play time + this tolerance is skipped instead of played late (and its note-off too)"><input type="checkbox" id="dropLate" checked> drop notes later than <input type="number" id="lateTol" value="30" min="0" max="500" style="width:56px"> ms</label>
       <label>octave <button id="octDown">-</button> <span id="octVal">4</span> <button id="octUp">+</button></label>
     </div>
     <div class="small">Keys: A W S E D F T G Y H U J K O L P (or click / touch). The buffer evens out network jitter:
-      notes play buffer ms after they were played, in the same rhythm. Raise it if the "late" count climbs.</div>
+      notes play buffer ms after they were played, in the same rhythm. On a jumpy connection (e.g. Starlink) either tick
+      "auto buffer" (everything in rhythm, a bit later) or keep "drop notes" on (late notes are skipped instead of coming out in a burst).</div>
     <div id="keys"></div>
   </div>
 
   <div class="panel">
     <h2>Players <span class="small" id="clockInfo"></span></h2>
-    <table><thead><tr><th>player</th><th>device</th><th>instrument</th><th>delay to you</th><th>late</th></tr></thead>
+    <table><thead><tr><th>player</th><th>device</th><th>instrument</th><th>delay to you</th><th>late / dropped</th></tr></thead>
       <tbody id="players"></tbody></table>
   </div>
 
@@ -225,7 +228,8 @@ async function flush() {
 // ---------------------------------------------------------------- receiving
 function player(ev) {
   let p = S.players.get(ev.device_id);
-  if (!p) { p = { username: ev.username, device: ev.device_name, program: ev.program, delays: [], late: 0 }; S.players.set(ev.device_id, p); }
+  if (!p) { p = { username: ev.username, device: ev.device_name, program: ev.program, delays: [], late: 0, dropped: 0, played: 0,
+                  droppedOn: new Set(), lastNote: 0 }; S.players.set(ev.device_id, p); }
   p.username = ev.username; p.device = ev.device_name; if (ev.program !== undefined) p.program = ev.program;
   return p;
 }
@@ -234,9 +238,21 @@ function handleEvent(ev) {
   if (ev.type !== 'midi') return;
   const p = player(ev);
   const delay = serverNow() - ev.t;                 // played on their side -> arrived here
-  p.delays.push(delay); if (p.delays.length > 30) p.delays.shift();
+  p.delays.push(delay); if (p.delays.length > 60) p.delays.shift();
+  p.lastNote = performance.now();
   const buffer = +$('buffer').value;
   let at = ev.t - S.offset + buffer - performance.timeOrigin;   // local performance.now() time to play it
+  // late notes: playing them now turns a network hiccup into a burst of fast notes. A note-on later than the
+  // tolerance is skipped (and later its note-off); a note-off whose note-on played always goes out (nothing hangs);
+  // controllers / pedal / instrument changes always apply.
+  const hi = ev.status & 0xF0, key = (ev.status & 0x0F) + ':' + ev.data1;
+  const isOn = hi === 0x90 && ev.data2 > 0, isOff = hi === 0x80 || (hi === 0x90 && ev.data2 === 0);
+  const tooLate = $('dropLate').checked && performance.now() - at > (+$('lateTol').value || 0);
+  let drop = false;
+  if (isOn) { if (tooLate) { p.droppedOn.add(key); drop = true; } else p.droppedOn.delete(key); }
+  else if (isOff || hi === 0xA0) { drop = p.droppedOn.has(key); if (isOff) p.droppedOn.delete(key); }
+  if (drop) { if (isOn) p.dropped++; return; }
+  if (isOn) p.played++;
   if (at < performance.now()) { p.late++; at = performance.now(); }
   if ((ev.status & 0xF0) === 0xC0) p.program = ev.data1;
   playMidi('d' + ev.device_id, ev.status, ev.data1, ev.data2, p.program, at);
@@ -268,7 +284,7 @@ async function refreshPlayers() {
       const tr = document.createElement('tr');
       const cells = [d.username, d.name + (d.device_id === S.deviceId ? ' (you)' : ''), instName(d.program),
                      d.device_id === S.deviceId ? '-' : (m === null ? 'no notes yet' : m.toFixed(0) + ' ms'),
-                     d.device_id === S.deviceId ? '' : String(p.late)];
+                     d.device_id === S.deviceId ? '' : p.late + ' / ' + (p.dropped || 0)];
       cells.forEach((c, i) => { const td = document.createElement('td'); td.textContent = c;
         if (i === 3 && m !== null && d.device_id !== S.deviceId) td.className = m < 60 ? 'good' : m < 120 ? 'ok' : 'bad';
         tr.appendChild(td); });
@@ -412,6 +428,22 @@ $('program').onchange = () => { if (!S.deviceId) return; sendMidi(0xC0, +$('prog
   api('device', { body: { room_id: S.room.room_id, device_name: $('deviceName').value.trim(), program: +$('program').value } }).catch(() => {}); };
 $('bufferVal').textContent = $('buffer').value + ' ms';
 setInterval(refreshPlayers, 3000);
+// auto buffer: just above the delay 90% of the active players' notes arrive within (+20 ms); up at once, down slowly
+function autoBuffer() {
+  if (!$('autoBuf').checked) return;
+  let need = -1;
+  for (const p of S.players.values()) {
+    if (performance.now() - p.lastNote > 20000 || p.delays.length < 5) continue;
+    const d = p.delays.slice().sort((x, y) => x - y);
+    need = Math.max(need, d[Math.floor(d.length * 0.9)]);
+  }
+  if (need < 0) return;
+  const target = Math.min(1000, Math.max(0, Math.ceil((need + 20) / 10) * 10)), cur = +$('buffer').value;
+  if (target > cur) $('buffer').value = target; else if (target < cur - 30) $('buffer').value = cur - 10;
+  $('bufferVal').textContent = $('buffer').value + ' ms (auto)';
+}
+setInterval(autoBuffer, 1000);
+$('autoBuf').onchange = () => { $('buffer').disabled = $('autoBuf').checked; if (!$('autoBuf').checked) $('bufferVal').textContent = $('buffer').value + ' ms'; };
 setInterval(() => { if (S.room) syncClock().catch(() => {}); }, 15000);
 setInterval(() => { if (S.deviceId) api('ping', { body: { device_id: S.deviceId } }).catch(() => {}); }, 30000);
 window.addEventListener('resize', () => { if (S.room) buildKeys(); });
