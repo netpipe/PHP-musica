@@ -500,10 +500,22 @@ function action_midi(PDO $pdo): void
 {
     require_post();
     $user = require_user($pdo);
-    $dev = get_owned_device($pdo, (int)$user['id'], (int)post_value('device_id', 0));
+    $dev = get_owned_device($pdo, (int)$user['id'], (int)any_value('device_id', 0));
     $now = now_ms();
 
+    // compact form in the URL, used by the Qt app with an EMPTY body:  &t0=<ms>&ev=status:data1:data2:dt,...
+    // (Qt's network code writes headers and body separately and never disables Nagle, so a POST with a body waited
+    //  ~40 ms for the server's delayed ACK on every send; headers-only requests go out in one piece)
     $list = post_value('events', null);
+    if (!is_array($list) && isset($_GET['ev'])) {
+        $t0 = (float)($_GET['t0'] ?? 0);
+        $list = [];
+        foreach (explode(',', (string)$_GET['ev']) as $item) {
+            $p = explode(':', $item);
+            if (count($p) !== 4) fail('bad ev item');
+            $list[] = ['status' => (int)$p[0], 'data1' => (int)$p[1], 'data2' => (int)$p[2], 't' => $t0 + (float)$p[3]];
+        }
+    }
     if (!is_array($list)) $list = [['status' => post_value('status', -1), 'data1' => post_value('data1', 0),
                                     'data2' => post_value('data2', 0), 't' => post_value('t', null)]];
     if (count($list) < 1) fail('no events');

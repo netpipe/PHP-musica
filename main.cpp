@@ -171,7 +171,7 @@ static QString instrumentName(int p)
 struct TestOptions {
     bool enabled = false;
     QString server, user, password, join, create, device, report, screenshot, soundfont;
-    int program = 0, buffer = 40, play = 0, seconds = 10, drop = -1, tolerance = -1, autobuffer = -1, playthrough = -1, usesf = -1, testsound = 0;
+    int program = 0, buffer = 40, play = 0, seconds = 10, drop = -1, tolerance = -1, autobuffer = -1, playthrough = -1, usesf = -1, testsound = 0, playgap = 150;
 };
 
 // ------------------------------------------------------------------------------------------- window
@@ -198,7 +198,7 @@ private:
     void joinRoom();
     void enterRoom(const QJsonObject &room);
     void connectDevice();
-    void syncClock(int samplesLeft = 5);
+    void syncClock(int samplesLeft = 8);
     void startPolling();
     void stopPolling();
     void poll(int gen);
@@ -260,7 +260,10 @@ private:
     int m_pollGen = 0;
     QPointer<QNetworkReply> m_pollReply;
     double m_offset = 0, m_rtt = 0, m_bestRtt = 1e9, m_bestOffset = 0;
-    bool m_clockSynced = false;                          // until the first sync, note times cannot be trusted
+    bool m_clockSynced = false;
+    std::deque<double> m_sendDelays;
+    bool m_urlSend = true;                               // notes in the URL (needs the new index.php); falls back to a body                     // played here -> reached the server (ms), last 20 batches
+    void updateClockLabel();                          // until the first sync, note times cannot be trusted
 
     QJsonArray m_outbox;
     bool m_sending = false;
@@ -679,14 +682,14 @@ void MainWindow::connectDevice()
 // NTP-style: the sample with the smallest round trip gives the best offset
 void MainWindow::syncClock(int samplesLeft)
 {
-    if (samplesLeft == 5) m_bestRtt = 1e9;
+    if (samplesLeft == 8) m_bestRtt = 1e9;
     double t0 = steadyMs();
-    // own connection + 3 s limit: a reused connection can sit behind another client's 20 s wait on servers that
-    // handle one connection per worker (PHP's built-in server), which stalled the first clock sync for good
-    QNetworkRequest req(urlFor("time"));
-    req.setRawHeader("Connection", "close");
-    QNetworkReply *r = m_net->get(req);
-    QTimer::singleShot(3000, r, [r] { r->abort(); });   // a lost sample just moves on to the next one
+    // NTP-style: the fastest of 8 samples wins. Over the normal kept-alive connection - a fresh connection per sample
+    // (round 3) put the TCP/TLS setup into every sample, which skewed the clock by one trip (60 ms on a 60 ms link):
+    // the Qt app's notes then reached others that much late. A sample stuck behind a busy server worker is dropped
+    // after 3 s; its replacement on a new connection is slower and so never chosen.
+    QNetworkReply *r = api("time");
+    QTimer::singleShot(3000, r, [r] { r->abort(); });
     connect(r, &QNetworkReply::finished, this, [this, r, t0, samplesLeft] {
         r->deleteLater();
         double t1 = steadyMs();
@@ -698,7 +701,7 @@ void MainWindow::syncClock(int samplesLeft)
         if (m_bestRtt < 1e9) {
             if (!m_clockSynced) log(QString("Clock synced with the server (ping %1 ms)").arg(m_bestRtt, 0, 'f', 0));
             m_offset = m_bestOffset; m_rtt = m_bestRtt; m_clockSynced = true;
-            m_clockLabel->setText(QString("your ping to the server: %1 ms").arg(m_rtt, 0, 'f', 0));
+            updateClockLabel();
         }
     });
 }
@@ -856,6 +859,14 @@ static double medianOf(std::deque<double> d)
     return d[d.size() / 2];
 }
 
+void MainWindow::updateClockLabel()
+{
+    QString t = QString("your ping to the server: %1 ms").arg(m_rtt, 0, 'f', 0);
+    double sd = medianOf(m_sendDelays);
+    if (sd >= 0) t += QString("  ·  your notes reach the server in %1 ms").arg(sd, 0, 'f', 0);
+    m_clockLabel->setText(t);
+}
+
 void MainWindow::refreshPlayers()
 {
     if (m_token.isEmpty() || m_room.isEmpty()) return;
@@ -908,11 +919,52 @@ void MainWindow::flushOutbox()
 {
     if (m_sending || m_outbox.isEmpty() || !m_deviceId) return;
     QJsonArray batch;
-    while (!m_outbox.isEmpty() && batch.size() < 256) { batch.append(m_outbox.first()); m_outbox.removeFirst(); }
-    QJsonObject b{{"device_id", m_deviceId}, {"events", batch}};
+    while (!m_outbox.isEmpty() && batch.size() < 64) { batch.append(m_outbox.first()); m_outbox.removeFirst(); }
     m_sending = true;
-    onJson(api("midi", &b), [this](const QJsonDocument &) { m_sending = false; flushOutbox(); },
-           [this](const QString &e) { m_sending = false; log("Send failed: " + e); flushOutbox(); });
+    const double firstT = batch.first().toObject()["t"].toDouble();
+    // The notes travel in the URL and the POST has NO body. Qt writes a request's headers and its body separately and
+    // never turns off Nagle's algorithm, so every POST with a body waited ~40 ms for the server's delayed ACK before
+    // the body left (measured: 42.9 ms per send on a local server, 0.6 ms in one piece) - which made the Qt -> others
+    // direction lag while browsers (one write) were instant. Headers-only requests go out in one write.
+    QStringList ev;
+    for (const QJsonValue &v : batch) {
+        QJsonObject o = v.toObject();
+        ev << QString("%1:%2:%3:%4").arg(o["status"].toInt()).arg(o["data1"].toInt()).arg(o["data2"].toInt())
+                  .arg(o["t"].toDouble() - firstT, 0, 'f', 1);
+    }
+    QNetworkReply *r;
+    if (m_urlSend) {
+        QNetworkRequest req(urlFor("midi", {{"device_id", QString::number(m_deviceId)}, {"t0", QString::number(firstT, 'f', 1)},
+                                            {"ev", ev.join(',')}}));
+        req.setRawHeader("Authorization", "Bearer " + m_token.toUtf8());
+        req.setHeader(QNetworkRequest::ContentTypeHeader, "application/x-www-form-urlencoded");
+        r = m_net->post(req, QByteArray());
+    } else {                                             // an older index.php on the server: JSON body as before
+        QJsonObject b{{"device_id", m_deviceId}, {"events", batch}};
+        r = api("midi", &b);
+    }
+    const bool viaUrl = m_urlSend;
+    onJson(r, [this, firstT](const QJsonDocument &d) {
+        // the server says when it got them: how long your notes take from your keyboard to the server
+        double now = d.object()["now"].toDouble();
+        if (now > 0 && m_clockSynced) {
+            m_sendDelays.push_back(now - firstT); if (m_sendDelays.size() > 20) m_sendDelays.pop_front();
+            updateClockLabel();
+            if (m_test.enabled) report(QJsonObject{{"type", "sent"}, {"to_server", now - firstT}});
+        }
+        m_sending = false; flushOutbox(); },
+           [this, batch, viaUrl](const QString &e) {
+               m_sending = false;
+               // an index.php that predates the URL form reads device_id and the notes only from a body:
+               // it answers "device not found" or "invalid MIDI" -> switch to the body form and resend
+               if (viaUrl && (e.contains("invalid MIDI") || e.contains("device not found"))) {
+                   m_urlSend = false;
+                   log("The server's index.php is older: sending notes the old way (update index.php for faster sending)");
+                   for (int i = batch.size() - 1; i >= 0; i--) m_outbox.prepend(batch.at(i));   // resend this batch
+               } else {
+                   log("Send failed: " + e);
+               }
+               flushOutbox(); });
 }
 
 void MainWindow::refreshMidiPorts()
@@ -1124,7 +1176,7 @@ void MainWindow::runTestStep()
     case 3:
         QTimer::singleShot(1500, this, [this] {           // let the clock sync settle
             for (int i = 0; i < m_test.play; i++) {
-                QTimer::singleShot(i * 150, this, [this, i] {
+                QTimer::singleShot(i * m_test.playgap, this, [this, i] {
                     unsigned char on[3] = {0x90, (unsigned char)(48 + i % 24), 100};
                     sendMidi(on, 3, steadyMs());
                     QTimer::singleShot(80, this, [this, i] { unsigned char off[3] = {0x80, (unsigned char)(48 + i % 24), 0}; sendMidi(off, 3, steadyMs()); });
@@ -1142,7 +1194,7 @@ int main(int argc, char **argv)
     QApplication::setApplicationName("PHP-musica");
     QCommandLineParser cl;
     cl.addHelpOption();
-    for (const char *o : {"server", "user", "password", "join", "create", "device", "program", "buffer", "play", "seconds", "report", "screenshot", "soundfont", "drop", "tolerance", "autobuffer", "playthrough", "usesf", "testsound"})
+    for (const char *o : {"server", "user", "password", "join", "create", "device", "program", "buffer", "play", "seconds", "report", "screenshot", "soundfont", "drop", "tolerance", "autobuffer", "playthrough", "usesf", "testsound", "playgap"})
         cl.addOption(QCommandLineOption(o, QString("test mode: ") + o, "value"));
     cl.process(app);
     TestOptions t;
@@ -1161,6 +1213,7 @@ int main(int argc, char **argv)
         if (cl.isSet("playthrough")) t.playthrough = cl.value("playthrough").toInt();
         if (cl.isSet("usesf")) t.usesf = cl.value("usesf").toInt();
         if (cl.isSet("testsound")) t.testsound = cl.value("testsound").toInt();
+        if (cl.isSet("playgap")) t.playgap = cl.value("playgap").toInt();
     }
     MainWindow w(t);
     w.show();
