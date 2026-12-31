@@ -936,6 +936,8 @@ void MainWindow::openInput()
         QCoreApplication::postEvent(this, new MidiInputEvent(m, len, steadyMs()));   // driver thread -> GUI thread
     }, &err);
     log(ok ? "MIDI input: " + m_in->currentText() : "MIDI input failed: " + QString::fromStdString(err));
+    if (ok && !m_hearMe->isChecked())
+        log("To hear your own keyboard through this app, tick \"hear myself\" (leave it off if the keyboard makes its own sound)");
 }
 
 void MainWindow::openOutput()
@@ -953,12 +955,9 @@ void MainWindow::openOutput()
         m_usedChannels = 0;
         for (auto &s : m_stats) s.second.channel = -1, s.second.notes = 0;   // instruments are sent again
     }
-    // picking an output while set to the built-in synth only: play through the output instead
-    // (outside the lock: the switch silences the synth through allNotesOff(), which takes the same lock)
-    if (ok && m_playThrough->currentIndex() == 0) {
-        m_playThrough->setCurrentIndex(1);
-        log("Now playing through the MIDI output only (change it in \"play through\": built-in synth / MIDI output / both)");
-    }
+    // no automatic switch (it silenced the built-in synth when a keyboard was picked as output too): just say how
+    if (ok && m_playThrough->currentIndex() == 0)
+        log("MIDI output selected, but \"play through\" is \"built-in synth\": set it to \"MIDI output only\" or \"both\" to use it");
 }
 
 // runs on the timing thread at the planned moment
