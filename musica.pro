@@ -23,3 +23,16 @@ SOURCES  += \
     fluidlite/fluid_voice.c fluidlite/stb_vorbis_impl.c
 win32: LIBS += -lm
 unix:  LIBS += -lm
+
+# the SoundFont travels with the program: inside the Mac app, next to the program elsewhere
+# (any .sf2/.sf3 placed there is found at start; the biggest one wins)
+macx {
+    soundfont.files = soundfont.sf2
+    soundfont.path = Contents/Resources
+    QMAKE_BUNDLE_DATA += soundfont
+} else {
+    CONFIG += file_copies
+    COPIES += soundfont
+    soundfont.files = soundfont.sf2
+    soundfont.path = $$OUT_PWD
+}

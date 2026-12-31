@@ -19,6 +19,9 @@
 #include <functional>
 #include <mutex>
 #include <thread>
+#include <cmath>
+#include <vector>
+#include <algorithm>
 
 extern "C" {
 #include "fluidlite.h"
@@ -103,6 +106,7 @@ public:
         if (len < 2) return;
         int ch = m[0] & 0x0F, d1 = m[1] & 0x7F, d2 = len > 2 ? (m[2] & 0x7F) : 0;
         std::lock_guard<std::mutex> l(m_mu);
+        if (m_e->sfId < 0) { toneMidi(m[0] & 0xF0, ch, d1, d2); return; }   // no SoundFont yet: simple tones
         fluid_synth_t *s = m_e->synth;
         switch (m[0] & 0xF0) {
         case 0x90: if (d2 > 0) { fluid_synth_noteon(s, ch, d1, d2); break; }   // note on with velocity 0 = off
@@ -120,14 +124,17 @@ public:
     {
         std::lock_guard<std::mutex> l(m_mu);
         for (int c = 0; c < 16; c++) { fluid_synth_cc(m_e->synth, c, 123, 0); fluid_synth_cc(m_e->synth, c, 120, 0); }
+        m_tones.clear();
     }
+    bool usingSimpleTones() const { std::lock_guard<std::mutex> l(m_mu); return m_e->sfId < 0; }
     void setGain(float g) { std::lock_guard<std::mutex> l(m_mu); m_gain = g; fluid_synth_set_gain(m_e->synth, g); }
 
     // stereo 16-bit frames (also used directly by the tests)
     int render(qint16 *out, int frames)
     {
         std::lock_guard<std::mutex> l(m_mu);
-        fluid_synth_write_s16(m_e->synth, frames, out, 0, 2, out, 1, 2);
+        if (m_e->sfId < 0) toneRender(out, frames);
+        else fluid_synth_write_s16(m_e->synth, frames, out, 0, 2, out, 1, 2);
         m_rendered += frames;
         return frames;
     }
@@ -177,8 +184,62 @@ private:
                 if (c != 9) fluid_synth_program_change(e->synth, c, e->programFor(m_chanProg[c]));
             fluid_synth_set_gain(e->synth, m_gain);
             old = m_e; m_e = e;
+            if (e->sfId >= 0) m_tones.clear();               // the SoundFont takes over
         }
         delete old;                                       // outside the lock
+    }
+
+    // ---- simple built-in tones, used while no SoundFont is loaded (FluidLite alone has no sounds) ----
+    struct Tone { int ch, key; double phase, freq, amp, env; bool release, drum, up; unsigned noise; };
+    std::vector<Tone> m_tones;
+    double m_bend[16] = {0};                              // semitones
+    void toneMidi(int hi, int ch, int d1, int d2)
+    {
+        if (hi == 0x90 && d2 > 0) {
+            if (m_tones.size() >= 48) m_tones.erase(m_tones.begin());
+            Tone t{ch, d1, 0, 440.0 * std::pow(2.0, (d1 - 69) / 12.0), 0.22 * d2 / 127.0, 0, false, ch == 9, false, 12345u + (unsigned)d1 * 2654435761u};
+            m_tones.push_back(t);
+        } else if (hi == 0x80 || hi == 0x90) {
+            for (Tone &t : m_tones) if (t.ch == ch && t.key == d1) t.release = true;
+        } else if (hi == 0xB0 && (d1 == 123 || d1 == 120)) {
+            if (d1 == 120) { m_tones.erase(std::remove_if(m_tones.begin(), m_tones.end(), [ch](const Tone &t) { return t.ch == ch; }), m_tones.end()); }
+            else for (Tone &t : m_tones) if (t.ch == ch) t.release = true;
+        } else if (hi == 0xC0) {
+            m_chanProg[ch] = d1;
+        } else if (hi == 0xE0) {
+            m_bend[ch] = ((d1 | (d2 << 7)) - 8192) / 8192.0 * 2.0;
+        }
+    }
+    void toneRender(qint16 *out, int frames)
+    {
+        const double rate = m_e->rate, att = 1.0 / (0.005 * rate);
+        const double dec = std::exp(-1.0 / (0.6 * rate)), rel = std::exp(-1.0 / (0.08 * rate));
+        for (int i = 0; i < frames; i++) {
+            double mix = 0;
+            for (Tone &t : m_tones) {
+                if (t.release) t.env *= rel;                          // release
+                else if (!t.up) { t.env += att; if (t.env >= 1.0) { t.env = 1.0; t.up = true; } }   // 5 ms attack
+                else t.env = 0.55 + (t.env - 0.55) * dec;             // then settle to a sustain level
+                double v;
+                if (t.drum) {                                       // channel 10: short noise burst
+                    t.noise = t.noise * 1664525u + 1013904223u;
+                    v = ((t.noise >> 9) / 4194304.0 - 1.0) * std::exp(-t.phase / ((t.key < 40 ? 0.12 : 0.05) * rate));
+                    t.phase += 1;
+                } else {
+                    double ph = t.phase - std::floor(t.phase), fam = m_chanProg[t.ch] >> 3;
+                    if (fam <= 1) v = 4 * std::fabs(ph - 0.5) - 1;                       // piano / percussion: triangle
+                    else if (fam == 2) v = ph < 0.5 ? 0.6 : -0.6;                        // organ: square
+                    else if (fam >= 3 && fam <= 7) v = 2 * ph - 1;                       // guitar, bass, strings, brass: saw
+                    else v = std::sin(6.283185307179586 * ph);                           // the rest: sine
+                    t.phase += t.freq * std::pow(2.0, m_bend[t.ch] / 12.0) / rate;
+                }
+                mix += v * t.amp * t.env;
+            }
+            int sv = (int)std::lround(std::max(-1.0, std::min(1.0, mix * m_gain / 0.6)) * 32000);
+            out[2 * i] = out[2 * i + 1] = (qint16)sv;
+        }
+        m_tones.erase(std::remove_if(m_tones.begin(), m_tones.end(), [](const Tone &t) {
+            return (t.release && t.env < 0.001) || (t.drum && t.phase > 48000); }), m_tones.end());
     }
 
     mutable std::mutex m_mu;                              // guards m_e (held only for short MIDI / render calls)

@@ -916,10 +916,15 @@ void MainWindow::allNotesOff()
 // ------------------------------------------------------------------------------------------- built-in synth
 QString MainWindow::findSoundFont() const
 {
-    QStringList dirs = { QCoreApplication::applicationDirPath(), QDir::currentPath() };
+    // next to the program; on a Mac inside the app (Contents/Resources) and next to the .app (the program itself
+    // sits in musica.app/Contents/MacOS, and Finder starts it with the current folder "/"); the build folder's
+    // parent (= the project folder when building in build/ or debug/release); the current folder
+    const QString app = QCoreApplication::applicationDirPath();
+    QStringList dirs = { app };
 #ifdef Q_OS_MAC
-    dirs << QCoreApplication::applicationDirPath() + "/../Resources";
+    dirs << app + "/../Resources" << app + "/../../..";
 #endif
+    dirs << app + "/.." << QDir::currentPath();
     for (const QString &d : dirs) {
         QDir dir(d);
         QStringList found = dir.entryList({"*.sf3", "*.sf2"}, QDir::Files, QDir::Size);   // biggest first = most instruments
@@ -954,14 +959,16 @@ void MainWindow::startSynth()
     m_audio->stop();
     m_synth->allNotesOff();
     if (!m_synthOn->isChecked()) { m_synthStatus->setText("synth off (notes go to the MIDI output only)"); return; }
-    if (m_sfPath->text().trimmed().isEmpty()) { m_synthStatus->setText("synth: choose a SoundFont (.sf2/.sf3)"); return; }
-    loadSoundFont(m_sfPath->text().trimmed());          // in the background (if not loaded yet)
+    // no SoundFont: the synth plays simple built-in tones, so there is always sound
+    if (!m_sfPath->text().trimmed().isEmpty()) loadSoundFont(m_sfPath->text().trimmed());   // in the background
     if (m_synthStatus->text().startsWith("synth off")) m_synthStatus->setText("synth: starting audio...");
     QPointer<QLabel> label = m_synthStatus;
     m_audio->start(m_audioBuf->value(), [this, label](bool ok, QString msg) {
         QMetaObject::invokeMethod(this, [this, label, ok, msg] {        // back to the GUI thread
             if (ok) { m_useSynth = true; m_audioInfo = msg; }
-            if (label && !label->text().contains("loading")) label->setText(ok ? "synth playing: " + msg : "synth: " + msg);
+            QString tones = m_synth->usingSimpleTones() && !label->text().contains("loading")
+                                ? "  |  no SoundFont: simple built-in tones - choose a .sf2/.sf3 for real instruments" : QString();
+            if (label && !label->text().contains("loading")) label->setText((ok ? "synth playing: " + msg : "synth: " + msg) + tones);
             log(ok ? "Synth on: " + msg : "Synth: " + msg);
         }, Qt::QueuedConnection);
     });
