@@ -39,6 +39,13 @@
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QNetworkRequest>
+// HTTP/2 stays OFF: Qt's HTTP/2 made every send slower on timepay.ca (first key 140-230 ms vs 92 ms over HTTP/1.1).
+// Qt 6 turns it on by default, so it is switched off explicitly (the attribute was renamed in Qt 5.15).
+#if QT_VERSION >= QT_VERSION_CHECK(5, 15, 0)
+#define MUSICA_HTTP2_ATTR QNetworkRequest::Http2AllowedAttribute
+#else
+#define MUSICA_HTTP2_ATTR QNetworkRequest::HTTP2AllowedAttribute
+#endif
 #include <QPlainTextEdit>
 #include <QPointer>
 #include <QPushButton>
@@ -151,6 +158,8 @@ struct PlayerStats {
     std::deque<double> delays;                       // last 60 measured delays (ms)
     int late = 0, notes = 0, dropped = 0;
     bool droppedOn[16][128] = {};                    // note-on skipped for lateness: skip its note-off too
+    bool sounding[16][128] = {};                     // note-on played and its note-off not yet
+    double pendingOff[16][128] = {};                 // a note-off that overtook its note-on (parallel sends): its t
     double lastNote = 0;                             // steadyMs of the last note (auto buffer: active players only)
 };
 
@@ -171,7 +180,7 @@ static QString instrumentName(int p)
 struct TestOptions {
     bool enabled = false;
     QString server, user, password, join, create, device, report, screenshot, soundfont;
-    int program = 0, buffer = 40, play = 0, seconds = 10, drop = -1, tolerance = -1, autobuffer = -1, playthrough = -1, usesf = -1, testsound = 0, playgap = 150;
+    int program = 0, buffer = 40, play = 0, seconds = 10, drop = -1, tolerance = -1, autobuffer = -1, playthrough = -1, usesf = -1, testsound = 0, playgap = 150, chordgap = 0, parallel = -1;
 };
 
 // ------------------------------------------------------------------------------------------- window
@@ -232,7 +241,7 @@ private:
     QComboBox *m_rooms, *m_program, *m_in, *m_out;
     QLabel *m_roomLabel, *m_status, *m_clockLabel;
     QSpinBox *m_buffer, *m_channelSpin, *m_noteSpin, *m_velSpin;
-    QCheckBox *m_hearMe, *m_ownChannels, *m_synthOn, *m_dropLate, *m_autoBuf;
+    QCheckBox *m_hearMe, *m_ownChannels, *m_synthOn, *m_dropLate, *m_autoBuf, *m_parallel;
     QComboBox *m_playThrough;                            // built-in synth / MIDI output / both
     std::atomic<bool> m_routeMidi{true};
     QSpinBox *m_lateTol;
@@ -266,7 +275,16 @@ private:
     void updateClockLabel();                          // until the first sync, note times cannot be trusted
 
     QJsonArray m_outbox;
-    bool m_sending = false;
+    int m_inflight = 0;                                  // sends on their way
+    double m_warmUntil = 0;                              // until then 3 connections to the server are open and idle
+    std::deque<double> m_reqTimes;                       // when this app started its requests (last second)
+    int recentRequests() {
+        const double now = steadyMs();
+        while (!m_reqTimes.empty() && now - m_reqTimes.front() > 1000) m_reqTimes.pop_front();
+        return (int)m_reqTimes.size();
+    }
+    QTimer *m_warmTimer = nullptr;
+    void warmConnections();
 
     midiio::In m_midiIn;
     midiio::Out m_midiOut;
@@ -380,7 +398,11 @@ MainWindow::MainWindow(const TestOptions &t, QWidget *parent)
     mr->addWidget(m_out); mr->addWidget(refreshBtn); mr->addStretch(1);
     f->addRow("MIDI", mr);
     QHBoxLayout *br = new QHBoxLayout; br->addWidget(new QLabel("buffer")); br->addWidget(m_buffer); br->addWidget(m_autoBuf);
-    br->addWidget(m_dropLate); br->addWidget(m_lateTol); br->addStretch(1);
+    m_parallel = new QCheckBox("parallel sends"); m_parallel->setChecked(m_settings.value("parallel", false).toBool());
+    m_parallel->setToolTip("Sends a quick 2nd/3rd key at once instead of after the first send comes back.\n"
+                           "Only for a server WITHOUT a requests-per-second limit: timepay.ca slows down an address\n"
+                           "making more than ~7 requests a second, and there one request at a time (off) works best.");
+    br->addWidget(m_dropLate); br->addWidget(m_lateTol); br->addWidget(m_parallel); br->addStretch(1);
     f->addRow("Playback", br);
     QHBoxLayout *br2 = new QHBoxLayout; br2->addWidget(m_ownChannels); br2->addWidget(m_hearMe); br2->addStretch(1);
     f->addRow("", br2);
@@ -435,6 +457,7 @@ MainWindow::MainWindow(const TestOptions &t, QWidget *parent)
     });
     connect(m_buffer, QOverload<int>::of(&QSpinBox::valueChanged), this, [this](int v) { m_settings.setValue("buffer", v); });
     connect(m_dropLate, &QCheckBox::toggled, this, [this](bool on) { m_settings.setValue("droplate", on); });
+    connect(m_parallel, &QCheckBox::toggled, this, [this](bool on) { m_settings.setValue("parallel", on); if (on) warmConnections(); });
     connect(m_lateTol, QOverload<int>::of(&QSpinBox::valueChanged), this, [this](int v) { m_settings.setValue("latetol", v); });
     connect(m_autoBuf, &QCheckBox::toggled, this, [this](bool on) { m_settings.setValue("autobuffer", on); m_buffer->setEnabled(!on); });
     m_buffer->setEnabled(!m_autoBuf->isChecked());
@@ -505,6 +528,7 @@ MainWindow::MainWindow(const TestOptions &t, QWidget *parent)
         if (m_test.drop >= 0) m_dropLate->setChecked(m_test.drop != 0);
         if (m_test.tolerance >= 0) m_lateTol->setValue(m_test.tolerance);
         if (m_test.autobuffer >= 0) m_autoBuf->setChecked(m_test.autobuffer != 0);
+        if (m_test.parallel >= 0) m_parallel->setChecked(m_test.parallel != 0);
         if (m_test.playthrough >= 0) m_playThrough->setCurrentIndex(m_test.playthrough);
         if (m_test.usesf >= 0) m_useSf->setChecked(m_test.usesf != 0);
         if (m_test.testsound) QTimer::singleShot(4000, this, [this] {
@@ -568,12 +592,15 @@ QUrl MainWindow::urlFor(const QString &action, const QList<QPair<QString, QStrin
 QNetworkReply *MainWindow::api(const QString &action, const QJsonObject *body, const QList<QPair<QString, QString>> &query)
 {
     QNetworkRequest req(urlFor(action, query));
+    req.setAttribute(MUSICA_HTTP2_ATTR, false);
+    m_reqTimes.push_back(steadyMs());
     if (!m_token.isEmpty()) req.setRawHeader("Authorization", "Bearer " + m_token.toUtf8());
+    QNetworkReply *r;
     if (body) {
         req.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
-        return m_net->post(req, QJsonDocument(*body).toJson(QJsonDocument::Compact));
-    }
-    return m_net->get(req);
+        r = m_net->post(req, QJsonDocument(*body).toJson(QJsonDocument::Compact));
+    } else r = m_net->get(req);
+    return r;
 }
 
 void MainWindow::onJson(QNetworkReply *r, std::function<void(const QJsonDocument &)> ok, std::function<void(const QString &)> fail)
@@ -672,11 +699,41 @@ void MainWindow::connectDevice()
         if (first) {
             m_lastId = (qint64)o["last_event_id"].toDouble();
             startPolling();
+            if (!m_warmTimer) {
+                m_warmTimer = new QTimer(this);
+                connect(m_warmTimer, &QTimer::timeout, this, &MainWindow::warmConnections);
+                m_warmTimer->start(2000);
+            }
+            QTimer::singleShot(1000, this, &MainWindow::warmConnections);
             refreshPlayers();
             log("Playing in the room as " + o["name"].toString());
             if (m_test.enabled) { report(QJsonObject{{"type", "device"}, {"device_id", m_deviceId}}); runTestStep(); }
         }
     });
+}
+
+// Keeps 3 connections to the server open: every ~6 s, 3 tiny requests at the same moment (the server closes a
+// connection after 10-20 s without use; checked every 2 s, skipped while busy). Then a quick second or third note goes out at once on an open connection.
+void MainWindow::warmConnections()
+{
+    if (!m_deviceId || m_token.isEmpty() || !m_parallel->isChecked()) return;
+    if (steadyMs() < m_warmUntil - 3000) return;           // still warm for a while
+    if (m_inflight > 0 || !m_outbox.isEmpty() || recentRequests() > 3) return;   // busy: next tick (2 s)
+    auto left = std::make_shared<int>(3), ok = std::make_shared<int>(0);
+    const double start = steadyMs();
+    for (int i = 0; i < 3; i++) {
+        QNetworkReply *r = api("time");
+        QTimer::singleShot(5000, r, [r] { r->abort(); });
+        connect(r, &QNetworkReply::finished, this, [this, r, left, ok, start] {
+            r->deleteLater();
+            if (r->error() == QNetworkReply::NoError) ++*ok;
+            if (--*left == 0) {
+                if (*ok == 3) m_warmUntil = start + 9000;      // before the server's idle close
+                else m_warmUntil = 0;
+                if (m_test.enabled) report(QJsonObject{{"type", "warm"}, {"ok", *ok}, {"ms", steadyMs() - start}});
+            }
+        });
+    }
 }
 
 // NTP-style: the sample with the smallest round trip gives the best offset
@@ -756,8 +813,11 @@ int MainWindow::channelFor(int deviceId, PlayerStats &p)
 void MainWindow::handleEvents(const QJsonArray &events, double arrival)
 {
     const double buffer = m_buffer->value();
-    for (const QJsonValue &v : events) {
-        QJsonObject e = v.toObject();
+    // players send up to 3 requests at once, so notes can arrive out of order: handle them in the order played
+    QVector<QJsonObject> evs;
+    for (const QJsonValue &v : events) evs.push_back(v.toObject());
+    std::stable_sort(evs.begin(), evs.end(), [](const QJsonObject &a, const QJsonObject &b) { return a["t"].toDouble() < b["t"].toDouble(); });
+    for (const QJsonObject &e : evs) {
         int dev = e["device_id"].toInt();
         QString who = e["username"].toString() + "/" + e["device_name"].toString();
         if (e["type"].toString() == "wav") {
@@ -789,12 +849,28 @@ void MainWindow::handleEvents(const QJsonArray &events, double arrival)
         const bool isOn = hi == 0x90 && m[2] > 0, isOff = hi == 0x80 || (hi == 0x90 && m[2] == 0);
         const bool tooLate = m_dropLate->isChecked() && arrival - due > m_lateTol->value();
         bool drop = false;
+        double pairedOffT = -1;                             // a held note-off that belongs to this note-on
         if (isOn) {
             p.droppedOn[sch][key] = tooLate;
             drop = tooLate;
-        } else if (isOff || hi == 0xA0) {
-            drop = p.droppedOn[sch][key];                   // its note-on never sounded
-            if (isOff) p.droppedOn[sch][key] = false;
+            double po = p.pendingOff[sch][key];
+            if (po > 0) {                                   // a note-off arrived before this note-on
+                if (po >= t && !tooLate) pairedOffT = po;   // it is this note's off: schedule both
+                p.pendingOff[sch][key] = 0;                 // (dropped note-on: its early off goes too)
+            }
+            if (!tooLate && pairedOffT < 0) p.sounding[sch][key] = true;
+        } else if (isOff) {
+            if (p.droppedOn[sch][key]) { drop = true; p.droppedOn[sch][key] = false; }   // its note-on never sounded
+            else if (p.sounding[sch][key]) p.sounding[sch][key] = false;                // normal case
+            else {                                          // no note-on yet: hold it until the note-on arrives
+                p.pendingOff[sch][key] = t;
+                QTimer::singleShot(30000, this, [this, dev, sch, key, t] {  // never came: nothing to stop
+                    auto it = m_stats.find(dev);
+                    if (it != m_stats.end() && it->second.pendingOff[sch][key] == t) it->second.pendingOff[sch][key] = 0; });
+                continue;
+            }
+        } else if (hi == 0xA0) {
+            drop = p.droppedOn[sch][key];
         }
         if (drop) {
             if (isOn) p.dropped++;
@@ -823,6 +899,10 @@ void MainWindow::handleEvents(const QJsonArray &events, double arrival)
             p.program = program;
         }
         m_sched.at(due, m, len);
+        if (pairedOffT > 0) {                               // the note-off that overtook it, at its own time
+            unsigned char off[3] = { (unsigned char)(0x80 | (m[0] & 0x0F)), m[1], 0 };
+            m_sched.at(std::max({arrival, pairedOffT - m_offset + buffer, due + 1}), off, 3);
+        }
         if (m_events->count() > 400) delete m_events->takeItem(m_events->count() - 1);
         m_events->insertItem(0, QString("%1  %2 %3 %4   delay %5 ms%6").arg(who).arg(m[0], 2, 16, QLatin1Char('0'))
                                     .arg(m[1]).arg(m[2]).arg(delay, 0, 'f', 0).arg(late ? "  LATE" : ""));
@@ -846,7 +926,9 @@ void MainWindow::autoBuffer()
         need = std::max(need, d[(size_t)(d.size() * 0.9)]);
     }
     if (need < 0) return;
-    int target = std::min(1000, std::max(0, (int)(std::ceil((need + 20) / 10.0) * 10)));
+    // at most 400 ms: a server stall of seconds used to push it to 1000 ms, and everything stayed late for ~a minute
+    // while it came back down (you'd rather miss a note than hear everything late)
+    int target = std::min(400, std::max(0, (int)(std::ceil((need + 20) / 10.0) * 10)));
     int cur = m_buffer->value();
     if (target > cur) m_buffer->setValue(target);
     else if (target < cur - 30) m_buffer->setValue(cur - 10);
@@ -914,13 +996,20 @@ void MainWindow::sendMidi(const unsigned char *m, int len, double whenSteady)
     flushOutbox();
 }
 
-// one request in flight; whatever piles up meanwhile goes out together
+// Up to 3 sends at once, so a second key doesn't wait a round trip for the first - but only
+//  - while 3 connections are already open (warmConnections): a parallel request with no open connection free needs
+//    a NEW one, TCP + TLS handshake, measured on timepay.ca 750 ms instead of 174 ms (round 6's mistake), and
+//  - while this app made fewer than 3 requests in the last second: shared hosting slows down an address that makes
+//    more than ~7 PHP requests a second (timepay.ca: 6/s fine, 12/s up to 4 s late), and the app, a browser on the
+//    same internet connection and their listening all count.
+// Otherwise one at a time, and whatever piles up meanwhile goes out together.
 void MainWindow::flushOutbox()
 {
-    if (m_sending || m_outbox.isEmpty() || !m_deviceId) return;
+    const bool parallelOk = m_parallel->isChecked() && steadyMs() < m_warmUntil && recentRequests() < 3;
+    if (m_inflight >= (parallelOk ? 3 : 1) || m_outbox.isEmpty() || !m_deviceId) return;
     QJsonArray batch;
     while (!m_outbox.isEmpty() && batch.size() < 64) { batch.append(m_outbox.first()); m_outbox.removeFirst(); }
-    m_sending = true;
+    m_inflight++;
     const double firstT = batch.first().toObject()["t"].toDouble();
     // The notes travel in the URL and the POST has NO body. Qt writes a request's headers and its body separately and
     // never turns off Nagle's algorithm, so every POST with a body waited ~40 ms for the server's delayed ACK before
@@ -938,12 +1027,18 @@ void MainWindow::flushOutbox()
                                             {"ev", ev.join(',')}}));
         req.setRawHeader("Authorization", "Bearer " + m_token.toUtf8());
         req.setHeader(QNetworkRequest::ContentTypeHeader, "application/x-www-form-urlencoded");
+        req.setAttribute(MUSICA_HTTP2_ATTR, false);
+        m_reqTimes.push_back(steadyMs());
         r = m_net->post(req, QByteArray());
     } else {                                             // an older index.php on the server: JSON body as before
         QJsonObject b{{"device_id", m_deviceId}, {"events", batch}};
         r = api("midi", &b);
     }
     const bool viaUrl = m_urlSend;
+    const double sentAt = steadyMs(); const int parallel = m_inflight; const bool warm = steadyMs() < m_warmUntil;
+    if (m_test.enabled)
+        connect(r, &QNetworkReply::finished, this, [this, sentAt, parallel, warm] {
+            report(QJsonObject{{"type", "sendrtt"}, {"rtt", steadyMs() - sentAt}, {"parallel", parallel}, {"warm", warm}, {"start", sentAt}}); });
     onJson(r, [this, firstT](const QJsonDocument &d) {
         // the server says when it got them: how long your notes take from your keyboard to the server
         double now = d.object()["now"].toDouble();
@@ -952,9 +1047,9 @@ void MainWindow::flushOutbox()
             updateClockLabel();
             if (m_test.enabled) report(QJsonObject{{"type", "sent"}, {"to_server", now - firstT}});
         }
-        m_sending = false; flushOutbox(); },
+        m_inflight--; flushOutbox(); },
            [this, batch, viaUrl](const QString &e) {
-               m_sending = false;
+               m_inflight--;
                // an index.php that predates the URL form reads device_id and the notes only from a body:
                // it answers "device not found" or "invalid MIDI" -> switch to the body form and resend
                if (viaUrl && (e.contains("invalid MIDI") || e.contains("device not found"))) {
@@ -1180,6 +1275,12 @@ void MainWindow::runTestStep()
                     unsigned char on[3] = {0x90, (unsigned char)(48 + i % 24), 100};
                     sendMidi(on, 3, steadyMs());
                     QTimer::singleShot(80, this, [this, i] { unsigned char off[3] = {0x80, (unsigned char)(48 + i % 24), 0}; sendMidi(off, 3, steadyMs()); });
+                    if (m_test.chordgap > 0)                    // a second key shortly after (two-key tap)
+                        QTimer::singleShot(m_test.chordgap, this, [this, i] {
+                            unsigned char on2[3] = {0x90, (unsigned char)(80 + i % 24), 100};
+                            sendMidi(on2, 3, steadyMs());
+                            QTimer::singleShot(80, this, [this, i] { unsigned char off2[3] = {0x80, (unsigned char)(80 + i % 24), 0}; sendMidi(off2, 3, steadyMs()); });
+                        });
                 });
             }
         });
@@ -1194,7 +1295,7 @@ int main(int argc, char **argv)
     QApplication::setApplicationName("PHP-musica");
     QCommandLineParser cl;
     cl.addHelpOption();
-    for (const char *o : {"server", "user", "password", "join", "create", "device", "program", "buffer", "play", "seconds", "report", "screenshot", "soundfont", "drop", "tolerance", "autobuffer", "playthrough", "usesf", "testsound", "playgap"})
+    for (const char *o : {"server", "user", "password", "join", "create", "device", "program", "buffer", "play", "seconds", "report", "screenshot", "soundfont", "drop", "tolerance", "autobuffer", "playthrough", "usesf", "testsound", "playgap", "chordgap", "parallel"})
         cl.addOption(QCommandLineOption(o, QString("test mode: ") + o, "value"));
     cl.process(app);
     TestOptions t;
@@ -1214,6 +1315,8 @@ int main(int argc, char **argv)
         if (cl.isSet("usesf")) t.usesf = cl.value("usesf").toInt();
         if (cl.isSet("testsound")) t.testsound = cl.value("testsound").toInt();
         if (cl.isSet("playgap")) t.playgap = cl.value("playgap").toInt();
+        if (cl.isSet("chordgap")) t.chordgap = cl.value("chordgap").toInt();
+        if (cl.isSet("parallel")) t.parallel = cl.value("parallel").toInt();
     }
     MainWindow w(t);
     w.show();

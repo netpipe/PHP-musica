@@ -89,6 +89,7 @@ header("Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-i
       <span id="bufferVal" class="small"></span>
       <label title="sets the buffer just above the real delay of the other players (90% of their notes in time)"><input type="checkbox" id="autoBuf"> auto buffer</label>
       <label title="a note arriving after its play time + this tolerance is skipped instead of played late (and its note-off too)"><input type="checkbox" id="dropLate" checked> drop notes later than <input type="number" id="lateTol" value="30" min="0" max="500" style="width:56px"> ms</label>
+      <label title="sends a quick 2nd/3rd key at once instead of after the first send comes back - only for a server WITHOUT a requests-per-second limit (timepay.ca slows down an address making more than ~7 requests a second; there leave it off)"><input type="checkbox" id="parallel"> parallel sends</label>
       <label>octave <button id="octDown">-</button> <span id="octVal">4</span> <button id="octUp">+</button></label>
     </div>
     <div class="small">Keys: A W S E D F T G Y H U J K O L P (or click / touch). The buffer evens out network jitter:
@@ -129,7 +130,7 @@ const instName = p => { let n = 'program ' + p; for (const [q, s] of INSTRUMENTS
 
 const S = { token: localStorage.getItem('musica_token') || '', user: localStorage.getItem('musica_user') || '',
   room: null, deviceId: 0, lastId: 0, pollGen: 0, offset: 0, rtt: 0, octave: 4,
-  outbox: [], sending: false, players: new Map(), midi: null, inPort: null, outPort: null };
+  outbox: [], inflight: 0, reqTimes: [], players: new Map(), midi: null, inPort: null, outPort: null };
 
 function log(t) {
   const li = document.createElement('li');
@@ -145,6 +146,7 @@ async function api(action, opt = {}) {
   if (S.token) init.headers['Authorization'] = 'Bearer ' + S.token;
   if (opt.form) { init.method = 'POST'; init.body = opt.form; }
   else if (opt.body) { init.method = 'POST'; init.headers['Content-Type'] = 'application/json'; init.body = JSON.stringify(opt.body); }
+  S.reqTimes.push(performance.now());
   const r = await fetch(API + '?' + q.toString(), init);
   let j = null; try { j = await r.json(); } catch (e) {}
   if (!r.ok) { const err = new Error((j && j.error) || ('HTTP ' + r.status)); err.status = r.status; throw err; }
@@ -215,13 +217,23 @@ function sendMidi(s, d1, d2) {
   playMidi('me', s, d1, d2, +$('program').value, performance.now());
   flush();
 }
+// requests this page made in the last second. Shared hosting slows down an address that makes more than ~7 PHP
+// requests a second (measured on timepay.ca: 6/s fine, 12/s up to 4 s late) - and the app, this page and their
+// listening all count - so extra parallel sends only while the page is well under that.
+function recentRequests() {
+  const now = performance.now();
+  while (S.reqTimes.length && now - S.reqTimes[0] > 1000) S.reqTimes.shift();
+  return S.reqTimes.length;
+}
 async function flush() {
-  if (S.sending || !S.outbox.length) return;
-  S.sending = true;
-  const batch = S.outbox.splice(0, 256);           // whatever piled up while the last request was in flight
+  // up to 3 sends on their way at once (a second key doesn't wait a round trip) - within the request budget;
+  // otherwise one at a time and whatever piles up meanwhile goes out together
+  if (S.inflight >= ($('parallel').checked && recentRequests() < 3 ? 3 : 1) || !S.outbox.length) return;
+  S.inflight++;
+  const batch = S.outbox.splice(0, 256);
   try { await api('midi', { body: { device_id: S.deviceId, events: batch } }); }
   catch (e) { log('send failed: ' + e.message); }
-  S.sending = false;
+  S.inflight--;
   if (S.outbox.length) flush();
 }
 
@@ -229,7 +241,7 @@ async function flush() {
 function player(ev) {
   let p = S.players.get(ev.device_id);
   if (!p) { p = { username: ev.username, device: ev.device_name, program: ev.program, delays: [], late: 0, dropped: 0, played: 0,
-                  droppedOn: new Set(), lastNote: 0 }; S.players.set(ev.device_id, p); }
+                  droppedOn: new Set(), sounding: new Set(), pendingOff: new Map(), lastNote: 0 }; S.players.set(ev.device_id, p); }
   p.username = ev.username; p.device = ev.device_name; if (ev.program !== undefined) p.program = ev.program;
   return p;
 }
@@ -248,14 +260,32 @@ function handleEvent(ev) {
   const hi = ev.status & 0xF0, key = (ev.status & 0x0F) + ':' + ev.data1;
   const isOn = hi === 0x90 && ev.data2 > 0, isOff = hi === 0x80 || (hi === 0x90 && ev.data2 === 0);
   const tooLate = $('dropLate').checked && performance.now() - at > (+$('lateTol').value || 0);
-  let drop = false;
-  if (isOn) { if (tooLate) { p.droppedOn.add(key); drop = true; } else p.droppedOn.delete(key); }
-  else if (isOff || hi === 0xA0) { drop = p.droppedOn.has(key); if (isOff) p.droppedOn.delete(key); }
+  // parallel sends can arrive out of order: a note-off that overtakes its note-on is held and matched
+  let drop = false, pairedOffT = -1;
+  if (isOn) {
+    if (tooLate) { p.droppedOn.add(key); drop = true; } else p.droppedOn.delete(key);
+    if (p.pendingOff.has(key)) {
+      const po = p.pendingOff.get(key); p.pendingOff.delete(key);
+      if (po >= ev.t && !tooLate) pairedOffT = po;
+    }
+    if (!tooLate && pairedOffT < 0) p.sounding.add(key);
+  } else if (isOff) {
+    if (p.droppedOn.has(key)) { p.droppedOn.delete(key); drop = true; }
+    else if (p.sounding.has(key)) p.sounding.delete(key);
+    else {                                          // no note-on yet: hold it until its note-on arrives (a slow send can bring it seconds later)
+      p.pendingOff.set(key, ev.t);
+      const t = ev.t; setTimeout(() => { if (p.pendingOff.get(key) === t) p.pendingOff.delete(key); }, 30000);
+      return;
+    }
+  } else if (hi === 0xA0) drop = p.droppedOn.has(key);
   if (drop) { if (isOn) p.dropped++; return; }
   if (isOn) p.played++;
   if (at < performance.now()) { p.late++; at = performance.now(); }
   if ((ev.status & 0xF0) === 0xC0) p.program = ev.data1;
   playMidi('d' + ev.device_id, ev.status, ev.data1, ev.data2, p.program, at);
+  if (pairedOffT > 0)                               // the note-off that overtook it, at its own time
+    playMidi('d' + ev.device_id, 0x80 | (ev.status & 0x0F), ev.data1, 0, p.program,
+             Math.max(performance.now(), pairedOffT - S.offset + buffer - performance.timeOrigin, at + 1));
 }
 async function pollLoop(gen) {
   while (gen === S.pollGen) {
@@ -263,7 +293,8 @@ async function pollLoop(gen) {
       const r = await api('events', { query: { room_id: S.room.room_id, after: S.lastId, timeout: 20, exclude_device: S.deviceId } });
       if (gen !== S.pollGen) return;
       S.lastId = r.last_id;
-      for (const ev of r.events) handleEvent(ev);
+      const evs = r.events.slice().sort((a, b) => (a.t || 0) - (b.t || 0));   // in the order they were played
+      for (const ev of evs) handleEvent(ev);
     } catch (e) {
       if (gen !== S.pollGen) return;
       log('connection problem: ' + e.message + ' (retrying)');
@@ -438,7 +469,9 @@ function autoBuffer() {
     need = Math.max(need, d[Math.floor(d.length * 0.9)]);
   }
   if (need < 0) return;
-  const target = Math.min(1000, Math.max(0, Math.ceil((need + 20) / 10) * 10)), cur = +$('buffer').value;
+  // at most 400 ms: a server stall of seconds used to push it to 1000 ms, and everything stayed late for ~a minute
+  // while it came back down (you'd rather miss a note than hear everything late)
+  const target = Math.min(400, Math.max(0, Math.ceil((need + 20) / 10) * 10)), cur = +$('buffer').value;
   if (target > cur) $('buffer').value = target; else if (target < cur - 30) $('buffer').value = cur - 10;
   $('bufferVal').textContent = $('buffer').value + ' ms (auto)';
 }
